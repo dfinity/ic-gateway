@@ -10,6 +10,7 @@
 mod api;
 mod cli;
 mod core;
+mod engine_domains;
 pub mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
