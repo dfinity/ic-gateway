@@ -23,6 +23,7 @@ use crate::cli::Cli;
 mod api;
 mod cli;
 mod core;
+mod engine_domains;
 mod log;
 #[cfg(feature = "mcp")]
 mod mcp;
