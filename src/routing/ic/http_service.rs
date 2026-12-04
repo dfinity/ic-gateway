@@ -39,6 +39,10 @@ task_local! {
 pub struct AgentHttpService {
     client: Arc<dyn ClientHttp<Full<Bytes>>>,
     retry_interval: Duration,
+    /// Hard ceiling on the size of any response body read by this service.
+    /// It applies also when the Agent doesn't set a limit of its own, so that
+    /// a misconfigured Agent can't make us buffer an unbounded upstream response.
+    max_response_size: usize,
 }
 
 impl AgentHttpService {
@@ -86,8 +90,12 @@ impl AgentHttpService {
             });
         }
 
+        // Never read more than our own ceiling, even if the Agent asks for more or sets no limit
+        let size_limit =
+            size_limit.map_or(self.max_response_size, |x| x.min(self.max_response_size));
+
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, size_limit.unwrap_or(usize::MAX));
+        let body = Limited::new(body, size_limit);
         let body = body
             .collect()
             .await
@@ -151,6 +159,9 @@ mod test {
     use ic_bn_lib::hval;
 
     use super::*;
+
+    /// Service-level response size ceiling used by most of the tests
+    const MAX_SIZE: usize = 1024;
 
     /// Client that replies with a canned sequence of statuses (the last one repeats
     /// forever) and records the requests it was called with.
@@ -227,7 +238,7 @@ mod test {
             StatusCode::BAD_GATEWAY,
             StatusCode::OK,
         ]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let resp = svc
             .call(&request_fn("http://foo/api/v2/status"), 5, None)
@@ -242,7 +253,7 @@ mod test {
     #[tokio::test]
     async fn test_retries_exhausted_returns_last_response() {
         let client = Arc::new(TestClient::new(&[StatusCode::SERVICE_UNAVAILABLE]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         // Retries are exhausted, so the last (still failing) response is returned
         // rather than an error.
@@ -259,7 +270,7 @@ mod test {
     #[tokio::test]
     async fn test_no_retries() {
         let client = Arc::new(TestClient::new(&[StatusCode::SERVICE_UNAVAILABLE]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let resp = svc
             .call(&request_fn("http://foo/api/v2/status"), 0, None)
@@ -275,7 +286,7 @@ mod test {
         // `BodyTimedOut` is not a connect error, so `http_error_needs_retrying` is
         // false and we must fail immediately instead of burning the retry budget.
         let client = Arc::new(FailingClient(AtomicUsize::new(0)));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let err = svc
             .call(&request_fn("http://foo/api/v2/status"), 5, None)
@@ -292,14 +303,10 @@ mod test {
     #[tokio::test]
     async fn test_request_generation_error_propagated() {
         let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let err = svc
-            .call(
-                &|| Err(AgentError::MessageError("nope".into())),
-                5,
-                None,
-            )
+            .call(&|| Err(AgentError::MessageError("nope".into())), 5, None)
             .await
             .unwrap_err();
 
@@ -310,7 +317,7 @@ mod test {
     #[tokio::test]
     async fn test_size_limit_exceeded() {
         let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         // "response-body" is 13 bytes
         let err = svc
@@ -325,9 +332,48 @@ mod test {
 
         // The exact limit is fine
         let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
         let resp = svc
             .call(&request_fn("http://foo/api/v2/status"), 0, Some(13))
+            .await
+            .unwrap();
+        assert_eq!(resp.into_body().len(), 13);
+    }
+
+    /// An Agent that sets no limit (or a larger one) is still held to the
+    /// service-level ceiling, so the response is never buffered in full.
+    #[tokio::test]
+    async fn test_service_size_limit_applies_without_agent_limit() {
+        // "response-body" is 13 bytes, the service ceiling is 5
+        for agent_limit in [None, Some(1_000_000)] {
+            let client = Arc::new(TestClient::new(&[StatusCode::OK]));
+            let svc = AgentHttpService::new(client.clone(), Duration::ZERO, 5);
+
+            let err = svc
+                .call(&request_fn("http://foo/api/v2/status"), 0, agent_limit)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(err, AgentError::TransportError(TransportError::Generic(_))),
+                "agent_limit = {agent_limit:?}: unexpected error: {err:?}"
+            );
+        }
+
+        // A smaller Agent limit still wins over the service ceiling
+        let client = Arc::new(TestClient::new(&[StatusCode::OK]));
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, 1_000_000);
+        assert!(
+            svc.call(&request_fn("http://foo/api/v2/status"), 0, Some(5))
+                .await
+                .is_err()
+        );
+
+        // Within the ceiling and without an Agent limit the body is read
+        let client = Arc::new(TestClient::new(&[StatusCode::OK]));
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, 13);
+        let resp = svc
+            .call(&request_fn("http://foo/api/v2/status"), 0, None)
             .await
             .unwrap();
         assert_eq!(resp.into_body().len(), 13);
@@ -336,7 +382,7 @@ mod test {
     #[tokio::test]
     async fn test_context_round_trip() {
         let client = Arc::new(TestClient::new(&[StatusCode::TOO_MANY_REQUESTS]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let ctx = CONTEXT
             .scope(Context::new(), async {
@@ -346,9 +392,13 @@ mod test {
                         .insert("x-request-id", hval!("req-42"));
                 });
 
-                svc.call(&request_fn("http://boundary.node:8443/api/v2/query"), 0, None)
-                    .await
-                    .unwrap();
+                svc.call(
+                    &request_fn("http://boundary.node:8443/api/v2/query"),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
 
                 CONTEXT.with(|x| {
                     let x = x.borrow();
@@ -386,7 +436,7 @@ mod test {
         // the keys, then a query). Only the non-read_state response headers must be
         // captured, otherwise they'd be reported for the wrong call.
         let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let (status, headers_in, hostname) = CONTEXT
             .scope(Context::new(), async {
@@ -416,7 +466,7 @@ mod test {
         // `create_agent` also uses this service outside of any request scope
         // (e.g. root key fetching), so a missing task-local must not panic.
         let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-        let svc = AgentHttpService::new(client.clone(), Duration::ZERO);
+        let svc = AgentHttpService::new(client.clone(), Duration::ZERO, MAX_SIZE);
 
         let resp = svc
             .call(&request_fn("http://foo/api/v2/status"), 0, None)
@@ -434,7 +484,7 @@ mod test {
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::OK,
         ]));
-        let svc = AgentHttpService::new(client.clone(), Duration::from_millis(20));
+        let svc = AgentHttpService::new(client.clone(), Duration::from_millis(20), MAX_SIZE);
 
         let start = tokio::time::Instant::now();
         let resp = svc

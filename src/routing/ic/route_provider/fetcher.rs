@@ -70,6 +70,7 @@ impl Metrics {
 #[derive(Debug)]
 pub struct AgentFetcher {
     agent: Agent,
+    timeout: Duration,
 }
 
 impl AgentFetcher {
@@ -77,10 +78,15 @@ impl AgentFetcher {
         route_provider: Arc<dyn RouteProvider>,
         http_service: Arc<dyn HttpService>,
         root_key: Option<Vec<u8>>,
+        max_response_size: usize,
+        timeout: Duration,
     ) -> Result<Self, RouteError> {
         let agent = Agent::builder()
             .with_arc_http_middleware(http_service)
             .with_arc_route_provider(route_provider)
+            // The reply comes from an API BN that we don't fully trust, so bound it
+            // the same way as for all other Agents.
+            .with_max_response_body_size(max_response_size)
             .build()
             .context("unable to build Agent")?;
 
@@ -88,18 +94,23 @@ impl AgentFetcher {
             agent.set_root_key(v);
         }
 
-        Ok(Self { agent })
+        Ok(Self { agent, timeout })
     }
 }
 
 #[async_trait]
 impl FetchesNodes for AgentFetcher {
     async fn fetch_nodes(&self) -> Result<Vec<String>, RouteError> {
-        let api_bns = self
-            .agent
-            .fetch_api_boundary_nodes_by_subnet_id(MAINNET_ROOT_SUBNET_ID)
-            .await
-            .map_err(|e| RouteError::UnableToFetchNodes(format!("{e:#}")))?;
+        // The HTTP client has no overall deadline, so make sure that a slow
+        // or never-ending reply can't stall the fetch loop forever.
+        let api_bns = tokio::time::timeout(
+            self.timeout,
+            self.agent
+                .fetch_api_boundary_nodes_by_subnet_id(MAINNET_ROOT_SUBNET_ID),
+        )
+        .await
+        .map_err(|_| RouteError::UnableToFetchNodes(format!("timed out after {:?}", self.timeout)))?
+        .map_err(|e| RouteError::UnableToFetchNodes(format!("{e:#}")))?;
 
         Ok(api_bns.into_iter().map(|x| x.domain).collect())
     }
@@ -228,8 +239,49 @@ mod test {
 
     use fqdn::fqdn;
 
+    use bytes::Bytes;
+    use http::{Request, Response};
+    use ic_bn_lib::ic_agent::{AgentError, agent::route_provider::RoundRobinRouteProvider};
+
     use super::*;
     use crate::routing::ic::route_provider::{FetchesNodes, RouteError};
+
+    /// HTTP service that never replies, like an upstream that trickles an endless body
+    #[derive(Debug)]
+    struct HangingService;
+
+    #[async_trait]
+    impl HttpService for HangingService {
+        async fn call<'a>(
+            &'a self,
+            _req: &'a (dyn Fn() -> Result<Request<Bytes>, AgentError> + Send + Sync),
+            _max_retries: usize,
+            _size_limit: Option<usize>,
+        ) -> Result<Response<Bytes>, AgentError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_fetcher_times_out() {
+        let fetcher = AgentFetcher::new(
+            Arc::new(RoundRobinRouteProvider::new(vec!["http://foo"]).unwrap()),
+            Arc::new(HangingService),
+            None,
+            1024,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), fetcher.fetch_nodes())
+            .await
+            .expect("fetch_nodes must not hang past its own timeout");
+
+        assert!(
+            matches!(&res, Err(RouteError::UnableToFetchNodes(e)) if e.contains("timed out")),
+            "unexpected result: {res:?}"
+        );
+    }
 
     #[derive(Default, Debug)]
     struct TestFetcher(AtomicUsize);
