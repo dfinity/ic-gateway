@@ -17,7 +17,7 @@ use http_body_util::{BodyExt, Full};
 use ic_bn_lib::{
     custom_domains::{CustomDomain, ProvidesCustomDomains},
     health::HealthManager,
-    http::{Client, ClientHttp, Error as HttpError},
+    http::{Client, ClientHttp, Error as HttpError, middleware::waf::WafLayer},
     ic_agent::{
         Agent,
         agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
@@ -116,6 +116,16 @@ pub async fn setup_test_router_with_http_client(
     http_client_hyper: Arc<dyn ClientHttp<Full<Bytes>>>,
     extra_args: &[&str],
 ) -> (Router, Vec<String>) {
+    setup_test_router_with_waf(tasks, http_client_hyper, extra_args, None).await
+}
+
+/// Same as [`setup_test_router_with_http_client`] but also allows supplying a WAF layer
+pub async fn setup_test_router_with_waf(
+    tasks: &mut TaskManager,
+    http_client_hyper: Arc<dyn ClientHttp<Full<Bytes>>>,
+    extra_args: &[&str],
+    waf_layer: Option<WafLayer>,
+) -> (Router, Vec<String>) {
     // SmallRng is Send which we require
     let mut rng = rand::rngs::SmallRng::from_entropy();
 
@@ -187,7 +197,7 @@ pub async fn setup_test_router_with_http_client(
         &Registry::new(),
         CancellationToken::new(),
         None,
-        None,
+        waf_layer,
         None,
         None,
     )
