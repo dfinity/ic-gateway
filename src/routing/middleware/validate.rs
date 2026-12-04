@@ -534,6 +534,67 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_middleware_canister_id_from_referer_cache_isolation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ic_bn_lib::http::cache::CacheBuilder;
+
+        use crate::routing::middleware::cache::{self, KeyExtractorCanister};
+
+        let canister_a = principal!("s6hwe-laaaa-aaaab-qaeba-cai");
+        let canister_b = principal!("rwlgt-iiaaa-aaaaa-aaaaa-cai");
+
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorCanister).build().unwrap());
+        let st = ValidateState::new(
+            Arc::new(TestResolver(Some(lookup(None, None)))),
+            false,
+            true,
+        );
+
+        // Upstream that returns the canister id it was asked for
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_handler = fetches.clone();
+        let router = Router::new()
+            .fallback(move |request: Request| {
+                let fetches = fetches_handler.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    request
+                        .extensions()
+                        .get::<CanisterId>()
+                        .unwrap()
+                        .0
+                        .to_text()
+                }
+            })
+            .layer(from_fn_with_state(cache, cache::middleware))
+            .layer(from_fn_with_state(st, middleware));
+
+        // Same URL, Referers naming different canisters
+        for (canister_id, expected_fetches) in [
+            (canister_a, 1),
+            (canister_b, 2),
+            (canister_a, 2),
+            (canister_b, 2),
+        ] {
+            let mut req = request("known.example.com", "/assets/index.js");
+            req.headers_mut().insert(
+                REFERER,
+                HeaderValue::from_str(&format!("http://{canister_id}.example.com/")).unwrap(),
+            );
+
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+
+            assert_eq!(body, canister_id.to_text());
+            assert_eq!(fetches.load(Ordering::SeqCst), expected_fetches);
+        }
+    }
+
+    #[tokio::test]
     async fn test_middleware_error_context_populated() {
         // The error pages need the authority & canister id to render, and they're
         // read from the task-local set up by `preprocess`.
