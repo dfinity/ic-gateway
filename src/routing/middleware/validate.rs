@@ -545,37 +545,46 @@ mod test {
         let canister_b = principal!("rwlgt-iiaaa-aaaaa-aaaaa-cai");
 
         let cache = Arc::new(CacheBuilder::new(KeyExtractorCanister).build().unwrap());
-        let st = ValidateState::new(
-            Arc::new(TestResolver(Some(lookup(None, None)))),
-            false,
-            true,
-        );
 
         // Upstream that returns the canister id it was asked for
         let fetches = Arc::new(AtomicUsize::new(0));
-        let fetches_handler = fetches.clone();
-        let router = Router::new()
-            .fallback(move |request: Request| {
-                let fetches = fetches_handler.clone();
-                async move {
-                    fetches.fetch_add(1, Ordering::SeqCst);
-                    request
-                        .extensions()
-                        .get::<CanisterId>()
-                        .unwrap()
-                        .0
-                        .to_text()
-                }
-            })
-            .layer(from_fn_with_state(cache, cache::middleware))
-            .layer(from_fn_with_state(st, middleware));
 
-        // Same URL, Referers naming different canisters
-        for (canister_id, expected_fetches) in [
-            (canister_a, 1),
-            (canister_b, 2),
-            (canister_a, 2),
-            (canister_b, 2),
+        // Routers sharing the cache & upstream, resolving the domain with the given `verify`
+        let make_router = |verify: bool| {
+            let mut lookup = lookup(None, None);
+            lookup.verify = verify;
+            let st = ValidateState::new(Arc::new(TestResolver(Some(lookup))), false, true);
+
+            let fetches = fetches.clone();
+            Router::new()
+                .fallback(move |request: Request| {
+                    let fetches = fetches.clone();
+                    async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        request
+                            .extensions()
+                            .get::<CanisterId>()
+                            .unwrap()
+                            .0
+                            .to_text()
+                    }
+                })
+                .layer(from_fn_with_state(cache.clone(), cache::middleware))
+                .layer(from_fn_with_state(st, middleware))
+        };
+        let router_verified = make_router(true);
+        let router_unverified = make_router(false);
+
+        // Same URL, Referers naming different canisters, then the same canister
+        // with a different verification mode
+        for (router, canister_id, expected_fetches) in [
+            (&router_verified, canister_a, 1),
+            (&router_verified, canister_b, 2),
+            (&router_verified, canister_a, 2),
+            (&router_verified, canister_b, 2),
+            (&router_unverified, canister_a, 3),
+            (&router_unverified, canister_a, 3),
+            (&router_verified, canister_a, 3),
         ] {
             let mut req = request("known.example.com", "/assets/index.js");
             req.headers_mut().insert(
