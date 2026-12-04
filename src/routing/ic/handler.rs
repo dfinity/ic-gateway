@@ -23,6 +23,15 @@ use crate::routing::{
     },
 };
 
+/// Whether a response can be served on a domain that requires verification
+fn response_verified(status: &IcResponseStatus, query_after_update: bool) -> bool {
+    // Verified by the HTTP gateway library (incl. verified range-request streaming)
+    status.metadata.response_verification_version.is_some()
+        // Certified update call response, unless parts of the body were fetched afterwards
+        // with unverified queries (streaming callbacks)
+        || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
+}
+
 #[derive(derive_new::new)]
 pub struct HandlerState {
     client: HttpGatewayClient,
@@ -75,7 +84,7 @@ pub async fn handler(
     };
 
     // Store request context info
-    let (resp, bn_req_meta, bn_resp_meta) = CONTEXT
+    let (resp, bn_req_meta, bn_resp_meta, query_after_update) = CONTEXT
         .scope(Context::new(), async {
             CONTEXT.with(|x| {
                 let hdr =
@@ -90,7 +99,7 @@ pub async fn handler(
             req.unsafe_set_skip_verification(!verify);
             let resp = req.send().await;
 
-            let (bn_req_meta, bn_resp_meta) = CONTEXT.with(|x| {
+            let (bn_req_meta, bn_resp_meta, query_after_update) = CONTEXT.with(|x| {
                 let mut x = x.borrow_mut();
                 let mut resp_meta = BNResponseMetadata::from(&mut x.headers_in);
                 resp_meta.status = Some(x.status.unwrap_or(StatusCode::OK));
@@ -100,10 +109,11 @@ pub async fn handler(
                         upstream: x.hostname.clone(),
                     },
                     resp_meta,
+                    x.query_after_update,
                 )
             });
 
-            (resp, bn_req_meta, bn_resp_meta)
+            (resp, bn_req_meta, bn_resp_meta, query_after_update)
         })
         .await;
 
@@ -116,10 +126,7 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
-    } else if verify
-        && ic_status.metadata.response_verification_version.is_none()
-        && !(ic_status.metadata.upgraded_to_update_call && !ic_status.streaming)
-    {
+    } else if verify && !response_verified(&ic_status, query_after_update) {
         // The library returns some responses unverified even when verification was requested
         // (e.g. callback-streamed bodies beyond its verified budget, or callback chunks
         // following an update call). Never serve those on a certified domain.
@@ -138,4 +145,39 @@ pub async fn handler(
     response.extensions_mut().insert(bn_resp_meta);
 
     response
+}
+
+#[cfg(test)]
+mod test {
+    use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
+
+    use super::*;
+
+    fn status(streaming: bool, upgraded: bool, version: Option<u16>) -> IcResponseStatus {
+        IcResponseStatus {
+            streaming,
+            metadata: HttpGatewayResponseMetadata {
+                upgraded_to_update_call: upgraded,
+                response_verification_version: version,
+                internal_error: None,
+            },
+        }
+    }
+
+    #[test]
+    fn test_response_verified() {
+        // Verified by the library, buffered or range-streamed
+        assert!(response_verified(&status(false, false, Some(2)), false));
+        assert!(response_verified(&status(true, false, Some(2)), false));
+        // Unverified callback streaming
+        assert!(!response_verified(&status(true, false, None), false));
+        assert!(!response_verified(&status(true, false, None), true));
+        // Update call without callbacks
+        assert!(response_verified(&status(false, true, None), false));
+        // Update call with buffered (unverified) callback chunks
+        assert!(!response_verified(&status(false, true, None), true));
+        // Update call that is still streaming
+        assert!(!response_verified(&status(true, true, None), false));
+        assert!(!response_verified(&status(true, true, None), true));
+    }
 }
