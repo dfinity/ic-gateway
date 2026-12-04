@@ -151,6 +151,7 @@ pub async fn setup(
     let http_service = Arc::new(http_service::AgentHttpService::new(
         http_client,
         cli.ic.ic_request_retry_interval,
+        cli.ic.ic_response_max_size,
     ));
 
     let agent = create_agent(cli, http_service, route_provider, None).await?;

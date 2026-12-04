@@ -218,7 +218,15 @@ pub async fn setup_route_provider(
         let rp = DynamicRouteProvider::new(
             seed_list,
             health_checker,
-            |x| Ok(Arc::new(AgentFetcher::new(x, http_service, root_key)?)),
+            |x| {
+                Ok(Arc::new(AgentFetcher::new(
+                    x,
+                    http_service,
+                    root_key,
+                    cli.ic.ic_response_max_size,
+                    cli.ic.ic_discovery_node_fetch_timeout,
+                )?))
+            },
             cli.ic.ic_use_k_top_api_nodes,
             cli.ic.ic_discovery_ewma_alpha,
             cli.ic.ic_discovery_reliability_weight,

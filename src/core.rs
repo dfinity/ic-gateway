@@ -144,6 +144,7 @@ pub async fn main(
     let http_service = Arc::new(AgentHttpService::new(
         http_client_hyper.clone(),
         cli.ic.ic_request_retry_interval,
+        cli.ic.ic_response_max_size,
     ));
 
     // Create route provider
@@ -171,6 +172,7 @@ pub async fn main(
     let http_service_ll = Arc::new(AgentHttpService::new(
         http_client_hyper_ll.clone(),
         cli.ic.ic_request_retry_interval,
+        cli.ic.ic_response_max_size,
     ));
 
     // Event sinks
