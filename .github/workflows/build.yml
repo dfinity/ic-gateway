@@ -73,8 +73,13 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/ic-gateway .debpkg/usr/sbin
           cp deploy/ic-gateway.service .debpkg/etc/systemd/system
           cp deploy/ic-gateway.env .debpkg/etc/default/ic-gateway
+          cp deploy/debian/postinst .debpkg/DEBIAN/postinst
 
           chmod -R g-s .debpkg
+
+          # The environment file may hold secrets, so it must be readable by root only
+          chmod 0600 .debpkg/etc/default/ic-gateway
+          chmod 0755 .debpkg/DEBIAN/postinst
 
       - uses: jiro4989/build-deb-action@1bd8ed1458d3dc331f62bf50468cce9b610fd0af
         with:
@@ -85,6 +90,12 @@ jobs:
           arch: amd64
           desc: "IC-Gateway Service"
           homepage: "https://github.com/dfinity/ic-gateway"
+
+      - name: Check package permissions
+        run: |
+          dpkg-deb -c ./*.deb
+          dpkg-deb -c ./*.deb | grep -E '^-rw------- root/root .* \./etc/default/ic-gateway$'
+          dpkg-deb -I ./*.deb postinst
 
       - uses: ncipollo/release-action@2c591bcc8ecdcd2db72b97d6147f871fcd833ba5
         with:

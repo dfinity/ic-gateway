@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+# /etc/default/ic-gateway is where the service is configured, including secrets
+# (admin API token, ACME credentials, Cloudflare token etc), so only root may read it.
+# systemd reads it as PID 1, so the service doesn't need wider permissions.
+# This also fixes installations made by the older packages that shipped it world-readable.
+case "$1" in
+    configure)
+        if [ -f /etc/default/ic-gateway ]; then
+            chown root:root /etc/default/ic-gateway
+            chmod 0600 /etc/default/ic-gateway
+        fi
+        ;;
+esac
+
+exit 0
