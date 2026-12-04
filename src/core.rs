@@ -104,6 +104,9 @@ pub async fn main(
 
     let registry = Registry::new_custom(Some(SERVICE_NAME.into()), None)
         .context("unable to create Prometheus registry")?;
+    registry
+        .register(Box::new(crate::log::JOURNALD_SEND_ERRORS.clone()))
+        .context("unable to register Journald metrics")?;
 
     // DNS resolver
     let dns_options: DnsOptions = (&cli.dns).into();

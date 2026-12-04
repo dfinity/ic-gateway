@@ -1,9 +1,11 @@
 use std::{
     os::unix::net::UnixDatagram,
+    sync::LazyLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Error};
+use prometheus::IntCounter;
 use serde::ser::{SerializeMap, Serializer as _};
 use serde_json::Serializer;
 use tracing::{Event, Level, Subscriber};
@@ -24,6 +26,25 @@ const JOURNALD_PATH: &str = "/run/systemd/journal/socket";
 
 /// EnvFilter suffix to suppress hickory_proto DNSSEC warnings (use with a level, e.g. `"warn,{this}"`).
 pub const LOG_LEVEL_OVERRIDES: &str = "hickory_proto::dnssec=error";
+
+/// Max size of the JSON message that we send to Journald as-is.
+/// A datagram can't be larger than the socket's send buffer (`net.core.wmem_default`,
+/// usually ~208KB), so keep well below that. Larger messages are replaced with
+/// a truncated version that's explicitly marked as such.
+const JOURNALD_MAX_MESSAGE_SIZE: usize = 64 * 1024;
+
+/// How much of the original message to keep in the truncated one
+const JOURNALD_TRUNCATED_PREFIX_SIZE: usize = 8 * 1024;
+
+/// Counts the events that couldn't be sent to Journald.
+/// Logging is set up before the metrics registry, so it's registered there later.
+pub static JOURNALD_SEND_ERRORS: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "log_journald_send_errors",
+        "Number of log events that could not be sent to Journald",
+    )
+    .unwrap()
+});
 
 // Journald protocol helper functions, stolen from tracing-journald crate
 fn put_value(buf: &mut Vec<u8>, value: &[u8]) {
@@ -74,6 +95,34 @@ fn event_to_json(event: &Event) -> Result<Vec<u8>, Error> {
     Ok(msg)
 }
 
+/// Replaces a message that's too large to be sent to Journald with a smaller one that is
+/// marked as truncated and carries the original size and the beginning of the original message.
+/// The beginning holds the first fields of the event (e.g. the request id of an access log entry).
+fn truncate_message(msg: &[u8], level: Level) -> Result<Vec<u8>, Error> {
+    // Our messages are always UTF-8 since they're produced by serde_json
+    let msg_str = std::str::from_utf8(msg).unwrap_or_default();
+    let prefix = &msg_str[..msg_str.floor_char_boundary(JOURNALD_TRUNCATED_PREFIX_SIZE)];
+
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let out = serde_json::to_vec(&serde_json::json!({
+        "timestamp": timestamp,
+        "level": level.as_str(),
+        "truncated": true,
+        "original_size": msg.len(),
+        "message_prefix": prefix,
+    }))?;
+
+    Ok(out)
+}
+
+/// Builds the Journald datagram
+fn journald_packet(meta: &tracing_core::Metadata, msg: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(msg.len() + 64);
+    put_priority(&mut buf, meta);
+    put_field_wellformed(&mut buf, "MESSAGE", msg);
+    buf
+}
+
 // tracing_subscriber Layer implementation that logs the events to Journald in JSON format
 struct JournaldLayer {
     socket: UnixDatagram,
@@ -96,22 +145,23 @@ where
     fn on_event(&self, event: &Event, _ctx: TracingContext<'_, S>) {
         // Do stuff in closure to simplify error handling
         let send = || -> Result<(), Error> {
-            let msg = event_to_json(event)?;
+            let mut msg = event_to_json(event)?;
 
-            // Prepare the Journald packet that should fit the message
-            // TODO optimize to a single allocation?
-            let mut buf = Vec::with_capacity(LOG_ENTRY_SIZE + 64);
-            put_priority(&mut buf, event.metadata());
-            put_field_wellformed(&mut buf, "MESSAGE", &msg);
+            // Make sure the message fits into a datagram, otherwise it would be silently lost
+            if msg.len() > JOURNALD_MAX_MESSAGE_SIZE {
+                msg = truncate_message(&msg, *event.metadata().level())?;
+            }
 
             // Send it
-            self.socket.send(&buf)?;
+            self.socket.send(&journald_packet(event.metadata(), &msg))?;
 
             Ok(())
         };
 
-        // We can't really handle any of the errors here, so ignore them
-        let _ = send();
+        // We can't log the error since we're the logger, but make the failure observable
+        if send().is_err() {
+            JOURNALD_SEND_ERRORS.inc();
+        }
     }
 }
 
@@ -175,4 +225,119 @@ pub fn setup_logging(cli: &Log) -> Result<Handle<EnvFilter, Registry>, Error> {
         .context("unable to set global subscriber")?;
 
     Ok(reload_handle)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// Parses the datagram back: returns the MESSAGE field
+    #[cfg(target_os = "linux")]
+    fn parse_packet(buf: &[u8]) -> Vec<u8> {
+        let prio = b"PRIORITY\n";
+        assert!(buf.starts_with(prio));
+        let mut buf = &buf[prio.len()..];
+        let len = usize::try_from(u64::from_le_bytes(buf[..8].try_into().unwrap())).unwrap();
+        buf = &buf[8 + len + 1..];
+
+        let msg = b"MESSAGE\n";
+        assert!(buf.starts_with(msg));
+        buf = &buf[msg.len()..];
+        let len = usize::try_from(u64::from_le_bytes(buf[..8].try_into().unwrap())).unwrap();
+        assert_eq!(buf.len(), 8 + len + 1);
+        buf[8..8 + len].to_vec()
+    }
+
+    #[test]
+    fn test_truncate_message() {
+        // Multi-byte chars right at the cut point must not break it
+        let big = format!(
+            r#"{{"request_id":"abc","path":"{}"}}"#,
+            "ä".repeat(JOURNALD_MAX_MESSAGE_SIZE)
+        );
+        assert!(big.len() > JOURNALD_MAX_MESSAGE_SIZE);
+
+        let out = truncate_message(big.as_bytes(), Level::INFO).unwrap();
+        assert!(out.len() < JOURNALD_TRUNCATED_PREFIX_SIZE + 1024);
+
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["level"], "INFO");
+        assert_eq!(v["original_size"], big.len());
+        let prefix = v["message_prefix"].as_str().unwrap();
+        assert!(prefix.starts_with(r#"{"request_id":"abc""#));
+        assert!(prefix.len() <= JOURNALD_TRUNCATED_PREFIX_SIZE);
+    }
+
+    /// End-to-end through the layer: an oversized event still produces
+    /// a (truncated) record instead of vanishing.
+    /// Linux-only (like Journald): e.g. macOS limits Unix datagrams to 2KB by default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_journald_layer_oversized_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sock");
+        let server = UnixDatagram::bind(&path).unwrap();
+
+        let socket = UnixDatagram::unbound().unwrap();
+        socket.connect(&path).unwrap();
+        let layer = JournaldLayer { socket };
+
+        let subscriber = Registry::default().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                request_id = "req-1",
+                header_user_agent = "x".repeat(300 * 1024)
+            );
+            tracing::info!(request_id = "req-2", path = "/small");
+        });
+
+        let mut buf = vec![0u8; 256 * 1024];
+
+        // Oversized one: truncated & marked
+        let n = server.recv(&mut buf).unwrap();
+        assert!(n < JOURNALD_MAX_MESSAGE_SIZE);
+        let msg = parse_packet(&buf[..n]);
+        let v: serde_json::Value = serde_json::from_slice(&msg).unwrap();
+        assert_eq!(v["truncated"], true);
+        assert!(v["original_size"].as_u64().unwrap() > 300 * 1024);
+        assert!(
+            v["message_prefix"]
+                .as_str()
+                .unwrap()
+                .contains(r#""request_id":"req-1""#)
+        );
+
+        // Small one: as-is
+        let n = server.recv(&mut buf).unwrap();
+        let msg = parse_packet(&buf[..n]);
+        let v: serde_json::Value = serde_json::from_slice(&msg).unwrap();
+        assert_eq!(v["request_id"], "req-2");
+        assert_eq!(v["path"], "/small");
+        assert!(v.get("truncated").is_none());
+    }
+
+    /// Send failures are counted instead of being silently dropped
+    #[test]
+    fn test_journald_layer_counts_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sock");
+        let server = UnixDatagram::bind(&path).unwrap();
+
+        let socket = UnixDatagram::unbound().unwrap();
+        socket.connect(&path).unwrap();
+        let layer = JournaldLayer { socket };
+
+        // The receiving end is gone
+        drop(server);
+        std::fs::remove_file(&path).unwrap();
+
+        let before = JOURNALD_SEND_ERRORS.get();
+        let subscriber = Registry::default().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(foo = "bar");
+        });
+
+        assert!(JOURNALD_SEND_ERRORS.get() > before);
+    }
 }
