@@ -170,7 +170,8 @@ pub async fn basic_http_gateway_test(env: &TestEnv) -> anyhow::Result<()> {
                 None,
             ),
             certified_domain.clone(),
-            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None),
+            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None)
+                .with_header("x-ic-error-cause", "backend_response_verification"),
         ),
         (
             "uncertified 10mb asset (unverified)".to_string(),
@@ -182,7 +183,8 @@ pub async fn basic_http_gateway_test(env: &TestEnv) -> anyhow::Result<()> {
                 Some(vec![0; 32]),
             ),
             certified_domain.clone(),
-            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None),
+            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None)
+                .with_header("x-ic-error-cause", "backend_response_verification"),
         ),
         (
             "uncertified 10mb asset (unverified) over raw".to_string(),

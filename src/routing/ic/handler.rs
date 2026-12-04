@@ -25,8 +25,12 @@ use crate::routing::{
 
 /// Whether a response can be served on a domain that requires verification
 fn response_verified(status: &IcResponseStatus, query_after_update: bool) -> bool {
-    // Verified by the HTTP gateway library (incl. verified range-request streaming)
-    status.metadata.response_verification_version.is_some()
+    // Verified by the HTTP gateway library. Streamed (range-request) responses need v2+:
+    // v1 does not certify the status code that the library relies on to assemble them.
+    status
+        .metadata
+        .response_verification_version
+        .is_some_and(|v| !status.streaming || v >= 2)
         // Certified update call response, unless parts of the body were fetched afterwards
         // with unverified queries (streaming callbacks)
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
@@ -169,6 +173,9 @@ mod test {
         // Verified by the library, buffered or range-streamed
         assert!(response_verified(&status(false, false, Some(2)), false));
         assert!(response_verified(&status(true, false, Some(2)), false));
+        // v1 is fine for buffered responses, but not for range-streamed ones
+        assert!(response_verified(&status(false, false, Some(1)), false));
+        assert!(!response_verified(&status(true, false, Some(1)), false));
         // Unverified callback streaming
         assert!(!response_verified(&status(true, false, None), false));
         assert!(!response_verified(&status(true, false, None), true));
