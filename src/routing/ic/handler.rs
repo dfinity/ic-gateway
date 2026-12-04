@@ -16,7 +16,7 @@ use ic_http_gateway_protocol::{CanisterRequest, HttpGatewayClient, HttpGatewayRe
 use super::{BNRequestMetadata, BNResponseMetadata};
 use crate::routing::{
     CanisterId, RequestCtx,
-    error_cause::{CanisterError, ErrorCause},
+    error_cause::{BackendError, CanisterError, ErrorCause},
     ic::{
         IcResponseStatus,
         http_service::{CONTEXT, Context},
@@ -67,6 +67,8 @@ pub async fn handler(
         }
     }
 
+    let verify = state.verify_response && ctx.verify;
+
     let args = HttpGatewayRequestArgs {
         canister_request: CanisterRequest::from_parts(parts, body),
         canister_id,
@@ -85,7 +87,7 @@ pub async fn handler(
             // Execute the request
             let mut req = state.client.request(args);
             // Skip verification if it's disabled globally or if it is a "raw" request.
-            req.unsafe_set_skip_verification(!state.verify_response || !ctx.verify);
+            req.unsafe_set_skip_verification(!verify);
             let resp = req.send().await;
 
             let (bn_req_meta, bn_resp_meta) = CONTEXT.with(|x| {
@@ -114,6 +116,17 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
+    } else if verify
+        && ic_status.metadata.response_verification_version.is_none()
+        && !(ic_status.metadata.upgraded_to_update_call && !ic_status.streaming)
+    {
+        // The library returns some responses unverified even when verification was requested
+        // (e.g. callback-streamed bodies beyond its verified budget, or callback chunks
+        // following an update call). Never serve those on a certified domain.
+        ErrorCause::Backend(BackendError::ResponseVerification(
+            "response could not be verified".into(),
+        ))
+        .into_response()
     } else {
         // Convert the HTTP gateway library response into an Axum response
         resp.canister_response.into_response()
