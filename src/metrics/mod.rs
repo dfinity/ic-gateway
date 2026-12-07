@@ -52,6 +52,24 @@ pub const HTTP_DURATION_BUCKETS: &[f64] = &[0.05, 0.2, 1.0, 2.0];
 pub const HTTP_REQUEST_SIZE_BUCKETS: &[f64] = &[128.0, KB, 2.0 * KB, 4.0 * KB, 8.0 * KB];
 pub const HTTP_RESPONSE_SIZE_BUCKETS: &[f64] = &[1.0 * KB, 8.0 * KB, 64.0 * KB, 256.0 * KB];
 
+/// Returns a bounded label value for the response status.
+///
+/// The status can be chosen by an untrusted upstream (e.g. a canister can return any code
+/// in 100..=999), so using it verbatim as a label would allow an unbounded number of series.
+/// Well-known codes are kept as-is, all others are collapsed into their class.
+fn status_label(status: &http::StatusCode) -> &str {
+    match status.as_u16() {
+        200 | 202 | 204 | 206 | 301 | 302 | 304 | 307 | 308 | 400 | 401 | 403 | 404 | 405
+        | 408 | 413 | 429 | 451 | 500 | 502 | 503 | 504 => status.as_str(),
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
 pub fn setup(
     registry: &Registry,
     tasks: &mut TaskManager,
@@ -290,7 +308,7 @@ pub async fn middleware(
             tls_version,
             method,
             http_version,
-            status.as_str(),
+            status_label(&status),
             &error_cause,
             cache_status_str,
             cache_bypass_reason_str,
@@ -439,4 +457,27 @@ pub async fn middleware(
     });
 
     Response::from_parts(parts, body)
+}
+
+#[cfg(test)]
+mod test {
+    use std::collections::HashSet;
+
+    use http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_status_label_bounded() {
+        let labels = (100..=999)
+            .map(|x| status_label(&StatusCode::from_u16(x).unwrap()).to_string())
+            .collect::<HashSet<_>>();
+        assert_eq!(labels.len(), 28);
+
+        assert_eq!(status_label(&StatusCode::OK), "200");
+        assert_eq!(status_label(&StatusCode::SERVICE_UNAVAILABLE), "503");
+        assert_eq!(status_label(&StatusCode::from_u16(299).unwrap()), "2xx");
+        assert_eq!(status_label(&StatusCode::IM_A_TEAPOT), "4xx");
+        assert_eq!(status_label(&StatusCode::from_u16(999).unwrap()), "other");
+    }
 }
