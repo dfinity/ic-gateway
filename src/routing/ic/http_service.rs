@@ -22,6 +22,11 @@ pub struct Context {
     pub headers_in: HeaderMap<HeaderValue>,
     pub headers_out: HeaderMap<HeaderValue>,
     pub status: Option<StatusCode>,
+    /// An update call was sent
+    pub update_called: bool,
+    /// A query was sent after an update call (e.g. a streaming callback).
+    /// Such queries are not verified by the HTTP gateway library.
+    pub query_after_update: bool,
 }
 
 impl Context {
@@ -52,10 +57,14 @@ impl AgentHttpService {
         size_limit: Option<usize>,
     ) -> Result<Response<Bytes>, HttpError> {
         let read_state = request.uri().path().ends_with("/read_state");
+        let update = request.uri().path().ends_with("/call");
+        let query = request.uri().path().ends_with("/query");
 
         // Add HTTP headers if requested
         let _ = CONTEXT.try_with(|x| {
             let mut ctx = x.borrow_mut();
+            ctx.query_after_update |= query && ctx.update_called;
+            ctx.update_called |= update;
             ctx.hostname = Some(
                 request
                     .uri()
@@ -428,6 +437,38 @@ mod test {
                 .unwrap(),
             "req-42"
         );
+    }
+
+    #[tokio::test]
+    async fn test_context_query_after_update() {
+        async fn run(uris: &[&'static str]) -> (bool, bool) {
+            let client = Arc::new(TestClient::new(&[StatusCode::OK]));
+            let svc = AgentHttpService::new(client, Duration::ZERO);
+
+            CONTEXT
+                .scope(Context::new(), async {
+                    for uri in uris {
+                        svc.call(&request_fn(uri), 0, None).await.unwrap();
+                    }
+
+                    CONTEXT.with(|x| {
+                        let x = x.borrow();
+                        (x.update_called, x.query_after_update)
+                    })
+                })
+                .await
+        }
+
+        let query = "http://foo/api/v3/canister/aaaaa-aa/query";
+        let call = "http://foo/api/v4/canister/aaaaa-aa/call";
+        let read_state = "http://foo/api/v3/canister/aaaaa-aa/read_state";
+
+        // Plain query
+        assert_eq!(run(&[query]).await, (false, false));
+        // Query upgraded to an update call without callbacks
+        assert_eq!(run(&[query, call, read_state]).await, (true, false));
+        // Query upgraded to an update call followed by a streaming callback query
+        assert_eq!(run(&[query, call, read_state, query]).await, (true, true));
     }
 
     #[tokio::test]

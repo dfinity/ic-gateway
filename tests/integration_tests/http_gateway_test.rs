@@ -20,7 +20,8 @@ use crate::helpers::{
 //   - non-root path: "/a/b/c"
 //   - invalid data (broken certification): "/invalid_data.txt"
 //   - large asset (6mb): "/6mb.txt" (verified streaming)
-//   - large asset (10mb): "/10mb.txt" (unverified streaming)
+//   - large asset (10mb): "/10mb.txt" (unverified streaming: rejected on the certified domain,
+//     served only over raw)
 // - retrieve asset via HTTP client through ic-gateway endpoint
 // - verify asset integrity
 
@@ -169,11 +170,8 @@ pub async fn basic_http_gateway_test(env: &TestEnv) -> anyhow::Result<()> {
                 None,
             ),
             certified_domain.clone(),
-            ExpectedResponse::new(
-                Some(StatusCode::OK),
-                Some("A".repeat(10 * 1024 * 1024).as_bytes().to_vec()),
-                None,
-            ),
+            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None)
+                .with_header("x-ic-error-cause", "backend_response_verification"),
         ),
         (
             "uncertified 10mb asset (unverified)".to_string(),
@@ -185,6 +183,19 @@ pub async fn basic_http_gateway_test(env: &TestEnv) -> anyhow::Result<()> {
                 Some(vec![0; 32]),
             ),
             certified_domain.clone(),
+            ExpectedResponse::new(Some(StatusCode::SERVICE_UNAVAILABLE), None, None)
+                .with_header("x-ic-error-cause", "backend_response_verification"),
+        ),
+        (
+            "uncertified 10mb asset (unverified) over raw".to_string(),
+            StaticAsset::new(
+                "/10mb.txt",
+                "A".repeat(10 * 1024 * 1024),
+                "text/plain",
+                "identity",
+                Some(vec![0; 32]),
+            ),
+            raw_domain.clone(),
             ExpectedResponse::new(
                 Some(StatusCode::OK),
                 Some("A".repeat(10 * 1024 * 1024).as_bytes().to_vec()),
