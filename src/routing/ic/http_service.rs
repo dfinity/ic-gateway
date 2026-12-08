@@ -443,7 +443,7 @@ mod test {
     async fn test_context_query_after_update() {
         async fn run(uris: &[&'static str]) -> (bool, bool) {
             let client = Arc::new(TestClient::new(&[StatusCode::OK]));
-            let svc = AgentHttpService::new(client, Duration::ZERO);
+            let svc = AgentHttpService::new(client, Duration::ZERO, MAX_SIZE);
 
             CONTEXT
                 .scope(Context::new(), async {
