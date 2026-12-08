@@ -24,13 +24,20 @@ use crate::routing::{
 };
 
 /// Whether a response can be served on a domain that requires verification
-fn response_verified(status: &IcResponseStatus, query_after_update: bool) -> bool {
-    // Verified by the HTTP gateway library. Streamed (range-request) responses need v2+:
-    // v1 does not certify the status code that the library relies on to assemble them.
+fn response_verified(
+    status: &IcResponseStatus,
+    http_status: StatusCode,
+    query_after_update: bool,
+) -> bool {
+    // Verified by the HTTP gateway library.
+    // v1 certifies only the body, but neither the status code nor `Content-Range`,
+    // so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
+    // range of the asset, either while the library assembles a range-streamed response
+    // or in a buffered 206 response to an explicit range request.
     status
         .metadata
         .response_verification_version
-        .is_some_and(|v| !status.streaming || v >= 2)
+        .is_some_and(|v| v >= 2 || (!status.streaming && http_status != StatusCode::PARTIAL_CONTENT))
         // Certified update call response, unless parts of the body were fetched afterwards
         // with unverified queries (streaming callbacks)
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
@@ -130,10 +137,17 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
-    } else if verify && !response_verified(&ic_status, query_after_update) {
-        // The library returns some responses unverified even when verification was requested
-        // (e.g. callback-streamed bodies beyond its verified budget, or callback chunks
-        // following an update call). Never serve those on a certified domain.
+    } else if verify
+        && !response_verified(
+            &ic_status,
+            resp.canister_response.status(),
+            query_after_update,
+        )
+    {
+        // The library returns some responses unverified, or only partially verified, even when
+        // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
+        // callback chunks following an update call or v1 partial responses).
+        // Never serve those on a certified domain.
         ErrorCause::Backend(BackendError::ResponseVerification(
             "response could not be verified".into(),
         ))
@@ -170,21 +184,36 @@ mod test {
 
     #[test]
     fn test_response_verified() {
+        const OK: StatusCode = StatusCode::OK;
+        const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
+
         // Verified by the library, buffered or range-streamed
-        assert!(response_verified(&status(false, false, Some(2)), false));
-        assert!(response_verified(&status(true, false, Some(2)), false));
-        // v1 is fine for buffered responses, but not for range-streamed ones
-        assert!(response_verified(&status(false, false, Some(1)), false));
-        assert!(!response_verified(&status(true, false, Some(1)), false));
+        assert!(response_verified(&status(false, false, Some(2)), OK, false));
+        assert!(response_verified(&status(true, false, Some(2)), OK, false));
+        // v2 certifies the status code, so a 206 for an explicit range request is fine
+        assert!(response_verified(
+            &status(false, false, Some(2)),
+            PARTIAL,
+            false
+        ));
+        // v1 is fine for buffered full responses, but not for range-streamed ones
+        assert!(response_verified(&status(false, false, Some(1)), OK, false));
+        assert!(!response_verified(&status(true, false, Some(1)), OK, false));
+        // v1 doesn't certify the status code or `Content-Range`, so no buffered 206 either
+        assert!(!response_verified(
+            &status(false, false, Some(1)),
+            PARTIAL,
+            false
+        ));
         // Unverified callback streaming
-        assert!(!response_verified(&status(true, false, None), false));
-        assert!(!response_verified(&status(true, false, None), true));
+        assert!(!response_verified(&status(true, false, None), OK, false));
+        assert!(!response_verified(&status(true, false, None), OK, true));
         // Update call without callbacks
-        assert!(response_verified(&status(false, true, None), false));
+        assert!(response_verified(&status(false, true, None), OK, false));
         // Update call with buffered (unverified) callback chunks
-        assert!(!response_verified(&status(false, true, None), true));
+        assert!(!response_verified(&status(false, true, None), OK, true));
         // Update call that is still streaming
-        assert!(!response_verified(&status(true, true, None), false));
-        assert!(!response_verified(&status(true, true, None), true));
+        assert!(!response_verified(&status(true, true, None), OK, false));
+        assert!(!response_verified(&status(true, true, None), OK, true));
     }
 }
