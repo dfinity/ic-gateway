@@ -11,8 +11,8 @@ use futures::TryFutureExt;
 use http::{
     HeaderValue, StatusCode, Version,
     header::{
-        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, DATE, HeaderName,
-        RETRY_AFTER, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+        CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+        DATE, HeaderName, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
     },
     uri::PathAndQuery,
 };
@@ -46,14 +46,22 @@ use crate::routing::error_cause::{BackendError, ClientError};
 const UPSTREAM_HEADERS_ALLOWED: [HeaderName; 4] =
     [CONTENT_LENGTH, CONTENT_ENCODING, RETRY_AFTER, DATE];
 
-/// Content types that the upstream may use for non-2xx responses.
-/// Neither of them is rendered as active content by the browsers.
-const UPSTREAM_ERROR_CONTENT_TYPES: [&str; 2] = ["application/cbor", "text/plain"];
-
 const CONTENT_TYPE_TEXT_PLAIN: HeaderValue = hval!("text/plain; charset=utf-8");
+
+/// Media types that the upstream may use for non-2xx responses, and the canonical
+/// content types that are sent to the client in their place.
+/// Neither of them is rendered as active content by the browsers.
+const UPSTREAM_ERROR_CONTENT_TYPES: [(&str, HeaderValue); 2] = [
+    ("application/cbor", CONTENT_TYPE_CBOR),
+    ("text/plain", CONTENT_TYPE_TEXT_PLAIN),
+];
 
 /// The API responses are never meant to be rendered by a browser
 const CSP_NONE: HeaderValue = hval!("default-src 'none'; frame-ancestors 'none'; sandbox");
+
+/// The API responses are not meant to be cached, and the upstream's own
+/// `Cache-Control` isn't passed through
+const CACHE_CONTROL_NO_STORE: HeaderValue = hval!("no-store");
 
 fn url_join(mut base: Url, mut path: &str) -> Result<Url, url::ParseError> {
     // Add trailing slash to the base URL if it's not there
@@ -84,20 +92,29 @@ pub fn http_error_needs_retrying(e: &HttpError) -> bool {
     }
 }
 
-/// Checks if the content type is one of those allowed for non-2xx upstream responses
-fn is_allowed_error_content_type(v: &HeaderValue) -> bool {
-    v.to_str()
-        .ok()
+/// Picks the content type for a non-2xx upstream response.
+///
+/// Only the media type of the upstream's value is looked at, and the canonical content type
+/// for it is returned. Nothing else from the upstream's value is ever sent to the client:
+/// e.g. `text/plain; charset=utf-8, text/html` would be read as HTML by some browsers.
+/// Anything that's not allowlisted becomes plain text.
+fn error_content_type(v: Option<&HeaderValue>) -> HeaderValue {
+    let media_type = v
+        .and_then(|x| x.to_str().ok())
         .and_then(|x| x.split(';').next())
-        .map(|x| x.trim().to_ascii_lowercase())
-        .is_some_and(|x| UPSTREAM_ERROR_CONTENT_TYPES.contains(&x.as_str()))
+        .map(|x| x.trim().to_ascii_lowercase());
+
+    UPSTREAM_ERROR_CONTENT_TYPES
+        .iter()
+        .find(|(k, _)| media_type.as_deref() == Some(*k))
+        .map_or(CONTENT_TYPE_TEXT_PLAIN, |(_, v)| v.clone())
 }
 
 /// Makes sure that whatever the upstream sends can't be interpreted by a browser as active content
 /// or affect the origin it's served on:
 /// - Only the allowlisted headers are kept
 /// - Successful responses are always CBOR, others either CBOR or plain text
-/// - Anti-sniffing, anti-framing and restrictive content policy headers are always set
+/// - Anti-sniffing, anti-framing, restrictive content policy and no-caching headers are always set
 fn sanitize_upstream_response(response: &mut Response) {
     let upstream = std::mem::take(response.headers_mut());
     let is_success = response.status().is_success();
@@ -114,17 +131,14 @@ fn sanitize_upstream_response(response: &mut Response) {
     let content_type = if is_success {
         CONTENT_TYPE_CBOR
     } else {
-        upstream
-            .get(CONTENT_TYPE)
-            .filter(|x| is_allowed_error_content_type(x))
-            .cloned()
-            .unwrap_or(CONTENT_TYPE_TEXT_PLAIN)
+        error_content_type(upstream.get(CONTENT_TYPE))
     };
 
     headers.insert(CONTENT_TYPE, content_type);
     headers.insert(X_CONTENT_TYPE_OPTIONS, X_CONTENT_TYPE_OPTIONS_NO_SNIFF);
     headers.insert(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
     headers.insert(CONTENT_SECURITY_POLICY, CSP_NONE);
+    headers.insert(CACHE_CONTROL, CACHE_CONTROL_NO_STORE);
 }
 
 /// Check if we need to retry the request based on the response that we got
@@ -570,6 +584,7 @@ mod test {
                 ("content-type", "text/html"),
                 ("x-content-type-options", "wrong"),
                 ("x-frame-options", "ALLOWALL"),
+                ("cache-control", "public, max-age=31536000"),
             ],
             ..Default::default()
         });
@@ -592,16 +607,31 @@ mod test {
             "nosniff"
         );
         assert_eq!(resp.headers().get(X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            resp.headers()
+                .get_all(CACHE_CONTROL)
+                .iter()
+                .collect::<Vec<_>>(),
+            vec!["no-store"]
+        );
     }
 
     /// Error replies keep a harmless content type (plain text or CBOR) so that
     /// the error body isn't mislabeled, but still get the protective headers.
+    /// Only the canonical form of the content type is sent, never the upstream's own value.
     #[tokio::test]
     async fn test_api_proxy_keeps_safe_error_content_type() {
-        for ct in [
-            "text/plain",
-            "text/plain; charset=utf-8",
-            "Application/CBOR",
+        for (ct, expected) in [
+            ("text/plain", "text/plain; charset=utf-8"),
+            ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+            ("Application/CBOR", "application/cbor"),
+            ("application/cbor; foo=bar", "application/cbor"),
+            // Some browsers pick the last of the comma-separated types
+            (
+                "text/plain; charset=utf-8, text/html",
+                "text/plain; charset=utf-8",
+            ),
+            ("application/cbor; x=y, text/html", "application/cbor"),
         ] {
             let client = Arc::new(RecordingClient {
                 status: Some(StatusCode::BAD_REQUEST),
@@ -618,7 +648,14 @@ mod test {
             .await;
 
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), ct);
+            assert_eq!(
+                resp.headers()
+                    .get_all(CONTENT_TYPE)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "{ct}"
+            );
             assert_eq!(
                 resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
                 "nosniff"
@@ -656,6 +693,7 @@ mod test {
                     ("access-control-allow-origin", "https://evil.example"),
                     ("x-content-type-options", "wrong"),
                     ("x-frame-options", "ALLOWALL"),
+                    ("cache-control", "public, max-age=31536000"),
                     ("retry-after", "5"),
                 ],
                 ..Default::default()
@@ -680,6 +718,11 @@ mod test {
             assert_eq!(h.get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
             assert_eq!(h.get(X_FRAME_OPTIONS).unwrap(), "DENY");
             assert_eq!(h.get(CONTENT_SECURITY_POLICY).unwrap(), CSP_NONE);
+            assert_eq!(
+                h.get_all(CACHE_CONTROL).iter().collect::<Vec<_>>(),
+                vec!["no-store"],
+                "{status}"
+            );
 
             for name in [
                 "set-cookie",
@@ -743,33 +786,41 @@ mod test {
     }
 
     #[test]
-    fn test_is_allowed_error_content_type() {
-        for ok in [
-            "text/plain",
-            "TEXT/PLAIN",
-            "text/plain; charset=utf-8",
-            " text/plain ;charset=utf-8",
-            "application/cbor",
+    fn test_error_content_type() {
+        for (ct, expected) in [
+            ("text/plain", CONTENT_TYPE_TEXT_PLAIN),
+            ("TEXT/PLAIN", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain; charset=utf-8", CONTENT_TYPE_TEXT_PLAIN),
+            (" text/plain ;charset=utf-8", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain; charset=utf-7", CONTENT_TYPE_TEXT_PLAIN),
+            (
+                "text/plain; charset=utf-8, text/html",
+                CONTENT_TYPE_TEXT_PLAIN,
+            ),
+            ("application/cbor", CONTENT_TYPE_CBOR),
+            ("application/cbor; x=\"a;b\", text/html", CONTENT_TYPE_CBOR),
+            // Not allowlisted
+            ("text/html", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain, text/html", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain-html", CONTENT_TYPE_TEXT_PLAIN),
+            ("application/xhtml+xml", CONTENT_TYPE_TEXT_PLAIN),
+            ("image/svg+xml", CONTENT_TYPE_TEXT_PLAIN),
+            ("application/javascript", CONTENT_TYPE_TEXT_PLAIN),
+            ("", CONTENT_TYPE_TEXT_PLAIN),
         ] {
-            assert!(
-                is_allowed_error_content_type(&HeaderValue::from_static(ok)),
-                "{ok}"
+            assert_eq!(
+                error_content_type(Some(&HeaderValue::from_static(ct))),
+                expected,
+                "{ct}"
             );
         }
 
-        for bad in [
-            "text/html",
-            "text/plain-html",
-            "application/xhtml+xml",
-            "image/svg+xml",
-            "application/javascript",
-            "",
-        ] {
-            assert!(
-                !is_allowed_error_content_type(&HeaderValue::from_static(bad)),
-                "{bad}"
-            );
-        }
+        // Not valid visible ASCII, or missing
+        assert_eq!(
+            error_content_type(Some(&HeaderValue::from_bytes(b"text/plain\xff").unwrap())),
+            CONTENT_TYPE_TEXT_PLAIN
+        );
+        assert_eq!(error_content_type(None), CONTENT_TYPE_TEXT_PLAIN);
     }
 
     /// The `ic-boundary` service headers are moved into the response extensions
