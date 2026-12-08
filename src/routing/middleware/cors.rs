@@ -11,14 +11,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http::{
-    Method, StatusCode,
+    HeaderMap, Method, StatusCode,
     header::{
         ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
         ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DNT, HeaderName,
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DNT, HOST, HeaderName,
         HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, ORIGIN, RANGE, USER_AGENT, VARY,
     },
+    uri::PathAndQuery,
 };
 use http_body::Body as _;
 use ic_bn_lib::{
@@ -29,7 +30,7 @@ use itertools::Itertools;
 use moka::sync::{Cache, CacheBuilder};
 use tower_http::cors::{Any, CorsLayer, preflight_request_headers};
 
-use crate::routing::{CanisterId, ErrorCause, ic::IcResponseStatus};
+use crate::routing::{CanisterId, ErrorCause, RequestCtx, ic::IcResponseStatus};
 
 const X_OC_JWT: HeaderName = hname!("x-oc-jwt");
 const X_OC_API_KEY: HeaderName = hname!("x-oc-api-key");
@@ -141,15 +142,18 @@ impl CorsStateHttp {
 
     /// Computes the key under which the canister's verdict for the given request is cached.
     ///
-    /// Returns `None` if the request is not a well-formed CORS preflight (`OPTIONS` with `Origin`
-    /// and `Access-Control-Request-Method`) without a body. How the canister answers anything
-    /// else says nothing about how it answers real preflights.
+    /// Returns `None` if the request is not a well-formed CORS preflight (`OPTIONS` with exactly
+    /// one `Origin` and `Access-Control-Request-Method`) without a body. How the canister answers
+    /// anything else says nothing about how it answers real preflights.
     ///
-    /// The verdict is scoped to the path and to the preflight headers (`Origin`,
-    /// `Access-Control-Request-Method` & `-Headers`), so that it is reused only for identical
-    /// preflights. Otherwise a client could get a preflight rejected by the canister
-    /// (e.g. with an origin or method that it doesn't allow) and make the gateway answer
-    /// everyone's preflights on that path with its default response.
+    /// The verdict is scoped to everything about the preflight that the client controls and the
+    /// canister sees: the host, the path & query and the preflight headers (`Origin`,
+    /// `Access-Control-Request-Method` & `-Headers`). It is also scoped to the verification mode,
+    /// so that a verdict based on an unverified response doesn't apply to the verified ones.
+    /// So the verdict is reused only for identical preflights. Otherwise a client could get
+    /// a preflight rejected by the canister (e.g. with an origin, method or query that it doesn't
+    /// allow) and make the gateway answer everyone's preflights to that URL with its default response.
+    ///
     /// The key is hashed to keep the memory usage bounded.
     fn invalid_key(&self, canister_id: CanisterId, request: &Request) -> Option<(CanisterId, u64)> {
         if request.method() != Method::OPTIONS {
@@ -162,18 +166,32 @@ impl CorsStateHttp {
         }
 
         let headers = request.headers();
-        let origin = headers.get(ORIGIN)?.as_bytes();
-        let method = headers.get(ACCESS_CONTROL_REQUEST_METHOD)?.as_bytes();
-        let req_headers = headers
-            .get_all(ACCESS_CONTROL_REQUEST_HEADERS)
-            .iter()
-            .map(HeaderValue::as_bytes)
-            .collect::<Vec<_>>();
+        let origin = single_header_value(headers, &ORIGIN)?;
+        let method = single_header_value(headers, &ACCESS_CONTROL_REQUEST_METHOD)?;
+        let all_values = |name: &HeaderName| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect::<Vec<_>>()
+        };
+
+        // Authority that picked the canister, and the verification mode
+        let ctx = request
+            .extensions()
+            .get::<Arc<RequestCtx>>()
+            .map(|x| (&x.authority, x.verify));
 
         Some((
             canister_id,
-            self.hasher
-                .hash_one((request.uri().path(), origin, method, req_headers)),
+            self.hasher.hash_one((
+                ctx,
+                all_values(&HOST),
+                request.uri().path_and_query().map(PathAndQuery::as_str),
+                origin,
+                method,
+                all_values(&ACCESS_CONTROL_REQUEST_HEADERS),
+            )),
         ))
     }
 
@@ -222,6 +240,13 @@ impl CorsStateHttp {
         hdr.insert(VARY, self.vary.clone());
         response
     }
+}
+
+/// Returns the value of the header if it's present exactly once
+fn single_header_value<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a [u8]> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value.as_bytes())
 }
 
 fn is_valid_preflight_response(response: &Response) -> bool {
@@ -351,7 +376,13 @@ mod test {
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
     use tower::ServiceExt;
 
-    use crate::routing::error_cause::{CanisterError, ClientError};
+    use fqdn::fqdn;
+
+    use crate::routing::{
+        RequestType,
+        domain::Domain,
+        error_cause::{CanisterError, ClientError},
+    };
 
     /// Response like the one the HTTP->IC handler produces when the canister answered
     fn canister_response(status: StatusCode) -> Response {
@@ -525,8 +556,9 @@ mod test {
 
     /// Only well-formed preflights without a body produce a verdict, and it's reused only for
     /// identical preflights. Otherwise a client could get some request to a path rejected by the
-    /// canister (a bare `OPTIONS`, one with a body or a preflight from an origin that the canister
-    /// doesn't allow) and make the gateway answer the real preflights to that path instead.
+    /// canister (a bare `OPTIONS`, one with a body or duplicate headers, a preflight from an origin,
+    /// with a query or for a host that the canister doesn't allow) and make the gateway answer
+    /// the real preflights to that path instead.
     #[tokio::test]
     async fn test_cors_invalid_cache_only_from_identical_preflights() {
         let canister_id = CanisterId(principal!("aaaaa-aa"));
@@ -541,8 +573,11 @@ mod test {
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
 
-                    let ok = req.headers().get(ORIGIN).is_some_and(|x| x == ORIGIN_GOOD)
-                        && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD)
+                    let hdr = req.headers();
+                    let ok = hdr.get_all(ORIGIN).iter().eq([ORIGIN_GOOD])
+                        && hdr.get_all(ACCESS_CONTROL_REQUEST_METHOD).iter().count() == 1
+                        && hdr.get(HOST).is_none_or(|x| x != "other.example")
+                        && req.uri().query() != Some("mode=unsupported")
                         && req
                             .into_body()
                             .collect()
@@ -570,16 +605,39 @@ mod test {
         let mut bare = options_request(canister_id, "/api");
         bare.headers_mut().clear();
 
+        let mut dup_origin = options_request(canister_id, "/api");
+        dup_origin
+            .headers_mut()
+            .append(ORIGIN, HeaderValue::from_static(ORIGIN_EVIL));
+
+        let mut dup_method = options_request(canister_id, "/api");
+        dup_method
+            .headers_mut()
+            .append(ACCESS_CONTROL_REQUEST_METHOD, hval!("PUT"));
+
+        let mut other_host = options_request(canister_id, "/api");
+        other_host
+            .headers_mut()
+            .insert(HOST, hval!("other.example"));
+
         for (name, req) in [
             ("bare OPTIONS", bare),
             (
                 "preflight with a body",
                 preflight_request(canister_id, "/api", ORIGIN_GOOD, "x"),
             ),
+            ("preflight with two origins", dup_origin),
+            ("preflight with two methods", dup_method),
+            // These are well-formed, so they get their own verdicts
             (
                 "preflight from a disallowed origin",
                 preflight_request(canister_id, "/api", ORIGIN_EVIL, ""),
             ),
+            (
+                "preflight with a disallowed query",
+                options_request(canister_id, "/api?mode=unsupported"),
+            ),
+            ("preflight for a disallowed host", other_host),
         ] {
             // Rejected by the canister, so the client gets the default preflight response
             let resp = router.clone().oneshot(req).await.unwrap();
@@ -590,11 +648,11 @@ mod test {
                 "{name}"
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
 
-        // Only the well-formed preflight got a verdict
+        // Only the well-formed preflights got a verdict
         s.invalid_canisters.run_pending_tasks();
-        assert_eq!(s.invalid_canisters.entry_count(), 1);
+        assert_eq!(s.invalid_canisters.entry_count(), 3);
 
         // The real preflights still reach the canister and get its answer
         for _ in 0..2 {
@@ -613,7 +671,7 @@ mod test {
                 "authorization"
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
 
         // The rejected preflight is now answered without asking the canister again
         let resp = router
@@ -621,7 +679,7 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
     }
 
     #[test]
@@ -650,14 +708,45 @@ mod test {
             .insert(ACCESS_CONTROL_REQUEST_HEADERS, hval!("authorization"));
         other.push(key(req).unwrap());
 
+        other.push(key(options_request(canister_id, "/api?foo=bar")).unwrap());
+
+        let mut req = options_request(canister_id, "/api");
+        req.headers_mut().insert(HOST, hval!("other.example"));
+        other.push(key(req).unwrap());
+
+        // Authority & verification mode
+        for (authority, verify) in [
+            ("foo.example", true),
+            ("foo.example", false),
+            ("bar.example", true),
+        ] {
+            let mut req = options_request(canister_id, "/api");
+            req.extensions_mut().insert(Arc::new(RequestCtx {
+                authority: fqdn!(authority),
+                domain: Domain {
+                    name: fqdn!(authority),
+                    custom: false,
+                    http: true,
+                    api: true,
+                },
+                verify,
+                request_type: RequestType::default(),
+            }));
+            other.push(key(req).unwrap());
+        }
+
         assert!(other.iter().all(|x| *x != base));
         assert!(other.iter().all_unique());
 
-        // Not a bodyless preflight
+        // Not a well-formed bodyless preflight
         for header in [ORIGIN, ACCESS_CONTROL_REQUEST_METHOD] {
             let mut req = options_request(canister_id, "/api");
-            req.headers_mut().remove(header);
-            assert_eq!(key(req), None);
+            req.headers_mut().remove(&header);
+            assert_eq!(key(req), None, "no {header}");
+
+            let mut req = options_request(canister_id, "/api");
+            req.headers_mut().append(&header, hval!("foo"));
+            assert_eq!(key(req), None, "two {header}");
         }
 
         let mut req = options_request(canister_id, "/api");
