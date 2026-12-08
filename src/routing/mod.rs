@@ -415,7 +415,10 @@ pub async fn setup_router(
                 // Keeps the responses that must not be shared out of the cache
                 Ok(ServiceBuilder::new()
                     .layer(from_fn_with_state(cache, cache::middleware))
-                    .layer(from_fn(cache::shared_cacheable_middleware))
+                    .layer(from_fn_with_state(
+                        !cli.cache.cache_disregard_cache_control,
+                        cache::shared_cacheable_middleware,
+                    ))
                     .into_inner())
             })
             .transpose()

@@ -580,13 +580,14 @@ pub struct Misc {
 #[derive(Args)]
 pub struct CacheConfig {
     /// Maximum size of in-memory cache in bytes. Specify a size to enable caching.
-    /// Currently the cache key is authority+path+query+range_header+canister_id+verification_mode
+    /// Currently the cache key is authority+port+path+query+range_header+canister_id+verification_mode
     /// plus whether the request carries credentials (`Authorization`, `Cookie`, `x-oc-jwt`, `x-oc-api-key`).
     ///
     /// Regardless of `--cache-disregard-cache-control` the responses with `Set-Cookie`, `Vary` or
     /// `Cache-Control: private` or `s-maxage` (the shared TTL isn't supported) are never cached,
     /// and neither are the responses to requests with credentials unless they're marked with
-    /// `Cache-Control: public`.
+    /// `Cache-Control: public`. Unless `--cache-disregard-cache-control` is set, `no-store` & `no-cache`
+    /// are honored anywhere in the `Cache-Control` headers.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 

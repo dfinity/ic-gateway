@@ -24,7 +24,10 @@ use tracing::warn;
 use crate::routing::{
     CanisterId, RequestCtx,
     error_cause::ErrorCause,
-    middleware::cors::{X_OC_API_KEY, X_OC_JWT},
+    middleware::{
+        cors::{X_OC_API_KEY, X_OC_JWT},
+        validate::authority_port,
+    },
 };
 
 /// Request headers that carry the client's credentials,
@@ -82,7 +85,11 @@ fn cache_control_directives(v: &str) -> Option<Vec<&str>> {
 /// - Responses to requests with credentials are stored only if they're explicitly marked as
 ///   shareable with `Cache-Control: public`. They're served only to the requests with credentials
 ///   too, see [`KeyExtractorCanister`].
-fn is_shared_cacheable(headers: &HeaderMap, credentials: bool) -> bool {
+///
+/// If `Cache-Control` is obeyed, then `no-store` & `no-cache` responses aren't stored either.
+/// The cache itself checks them too, but it looks only at the first recognized directive of the
+/// first header, so e.g. `max-age=60, no-store` would be stored for 60 seconds.
+fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_control: bool) -> bool {
     if headers.contains_key(SET_COOKIE) || headers.contains_key(VARY) {
         return false;
     }
@@ -96,6 +103,12 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool) -> bool {
 
         for name in directives {
             if name.eq_ignore_ascii_case("private") || name.eq_ignore_ascii_case("s-maxage") {
+                return false;
+            }
+
+            if obey_cache_control
+                && (name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache"))
+            {
                 return false;
             }
 
@@ -120,7 +133,13 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool) -> bool {
 pub struct KeyExtractorCanister;
 
 impl KeyExtractor for KeyExtractorCanister {
-    type Key = ([u8; 20], Option<CanisterId>, Option<bool>, bool);
+    type Key = (
+        [u8; 20],
+        Option<CanisterId>,
+        Option<bool>,
+        bool,
+        Option<u16>,
+    );
 
     fn extract<T>(&self, req: &Request<T>) -> Result<Self::Key, CacheError> {
         Ok((
@@ -128,6 +147,8 @@ impl KeyExtractor for KeyExtractorCanister {
             req.extensions().get::<CanisterId>().copied(),
             req.extensions().get::<Arc<RequestCtx>>().map(|x| x.verify),
             has_credentials(req.headers()),
+            // The URI key has no port, but the canister gets it in Host
+            authority_port(req.uri(), req.headers()),
         ))
     }
 }
@@ -186,7 +207,13 @@ impl http_body::Body for UnsizedBody {
 /// The cache can't be told to skip a particular response, but it never stores the ones with an
 /// unknown body size, so the body of such responses is wrapped to hide its size.
 /// The `Content-Length` header is then set explicitly, so the client gets the same response.
-pub async fn shared_cacheable_middleware(request: Request, next: Next) -> Response {
+///
+/// The state is whether the cache obeys `Cache-Control`.
+pub async fn shared_cacheable_middleware(
+    State(obey_cache_control): State<bool>,
+    request: Request,
+    next: Next,
+) -> Response {
     // Only GET responses are cached
     if request.method() != Method::GET {
         return next.run(request).await;
@@ -196,7 +223,9 @@ pub async fn shared_cacheable_middleware(request: Request, next: Next) -> Respon
     let response = next.run(request).await;
 
     // Only successful responses are cached
-    if !response.status().is_success() || is_shared_cacheable(response.headers(), credentials) {
+    if !response.status().is_success()
+        || is_shared_cacheable(response.headers(), credentials, obey_cache_control)
+    {
         return response;
     }
 
@@ -305,6 +334,8 @@ mod test {
                 "/private" => vec![("cache-control", "private, max-age=60")],
                 "/vary" => vec![("vary", "accept-language")],
                 "/public" => vec![("cache-control", "public, max-age=60")],
+                "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
+                "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
                 _ => vec![],
             };
 
@@ -387,6 +418,31 @@ mod test {
         for path in ["/host1", "/host2", "/host3"] {
             assert_eq!(client.hosts(path), vec![Some(host.clone())], "{path}");
         }
+
+        // The port is kept, whichever source the authority came from
+        let host_port = format!("{host}:8443");
+        get(&mut router, &format!("http://{host_port}/port1"), &[]).await;
+        get(&mut router, "/port2", &[(HOST, &host_port)]).await;
+        get(
+            &mut router,
+            "/port3",
+            &[(HOST, "evil.example:1234"), (X_FORWARDED_HOST, &host_port)],
+        )
+        .await;
+
+        for path in ["/port1", "/port2", "/port3"] {
+            assert_eq!(client.hosts(path), vec![Some(host_port.clone())], "{path}");
+        }
+
+        // ...and the responses for different ports are cached separately
+        for _ in 0..2 {
+            get(&mut router, &format!("http://{host_port}/port4"), &[]).await;
+            get(&mut router, &format!("http://{host}/port4"), &[]).await;
+        }
+        assert_eq!(
+            client.hosts("/port4"),
+            vec![Some(host_port.clone()), Some(host.clone())]
+        );
     }
 
     /// Responses that might be specific to a client are never served to the others
@@ -419,6 +475,19 @@ mod test {
             get(&mut router, &url("/public"), &[]).await;
         }
         assert_eq!(client.calls("/public"), 2);
+
+        // `no-store` is honored even if it comes after the directives that the cache recognizes
+        for _ in 0..2 {
+            get(
+                &mut router,
+                &url("/public-no-store"),
+                &[(COOKIE, "session=foo")],
+            )
+            .await;
+            get(&mut router, &url("/max-age-no-store"), &[]).await;
+        }
+        assert_eq!(client.calls("/public-no-store"), 2);
+        assert_eq!(client.calls("/max-age-no-store"), 2);
 
         // Responses that set cookies, are private or vary on request headers are never stored
         for path in ["/set-cookie", "/private", "/vary"] {
@@ -467,7 +536,7 @@ mod test {
                 headers(&[(CACHE_CONTROL, "public, ext=\"foo")]),
                 headers(&[(CACHE_CONTROL, "public, ext=\"foo\\\"")]),
             ] {
-                assert!(!is_shared_cacheable(&h, credentials), "{h:?}");
+                assert!(!is_shared_cacheable(&h, credentials, true), "{h:?}");
             }
 
             let mut h = HeaderMap::new();
@@ -475,7 +544,7 @@ mod test {
                 CACHE_CONTROL,
                 HeaderValue::from_bytes(b"max-age=\xff").unwrap(),
             );
-            assert!(!is_shared_cacheable(&h, credentials), "{h:?}");
+            assert!(!is_shared_cacheable(&h, credentials, true), "{h:?}");
 
             for h in [
                 headers(&[(CACHE_CONTROL, "public")]),
@@ -483,7 +552,7 @@ mod test {
                 headers(&[(CACHE_CONTROL, "ext=\"a, private\", public")]),
                 headers(&[(CACHE_CONTROL, "ext=\"a\\\", private\", public")]),
             ] {
-                assert!(is_shared_cacheable(&h, credentials), "{h:?}");
+                assert!(is_shared_cacheable(&h, credentials, true), "{h:?}");
             }
         }
 
@@ -496,8 +565,26 @@ mod test {
             headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a, public, b\"")]),
             headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a\\\", public, b\"")]),
         ] {
-            assert!(is_shared_cacheable(&h, false), "{h:?}");
-            assert!(!is_shared_cacheable(&h, true), "{h:?}");
+            assert!(is_shared_cacheable(&h, false, true), "{h:?}");
+            assert!(!is_shared_cacheable(&h, true, true), "{h:?}");
+        }
+
+        // `no-store` & `no-cache` anywhere prevent storing if `Cache-Control` is obeyed,
+        // the cache itself would only look at the first recognized directive
+        for h in [
+            headers(&[(CACHE_CONTROL, "no-store")]),
+            headers(&[(CACHE_CONTROL, "public, max-age=60, no-store")]),
+            headers(&[(CACHE_CONTROL, "public, max-age=60, No-Cache")]),
+            headers(&[
+                (CACHE_CONTROL, "public, max-age=60"),
+                (CACHE_CONTROL, "no-store"),
+            ]),
+        ] {
+            for credentials in [false, true] {
+                assert!(!is_shared_cacheable(&h, credentials, true), "{h:?}");
+                // Unless the operator chose to disregard them
+                assert!(is_shared_cacheable(&h, false, false), "{h:?}");
+            }
         }
     }
 

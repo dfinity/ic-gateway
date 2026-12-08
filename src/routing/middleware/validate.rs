@@ -9,8 +9,12 @@ use axum::{
 use candid::Principal;
 use derive_new::new;
 use fqdn::FQDN;
-use http::header::REFERER;
-use ic_bn_lib::http::extract_authority;
+use http::{
+    HeaderMap, Uri,
+    header::{HOST, REFERER},
+    uri::Authority,
+};
+use ic_bn_lib::http::{extract_authority, headers::X_FORWARDED_HOST};
 use url::{Url, form_urlencoded};
 
 use crate::routing::{
@@ -18,6 +22,24 @@ use crate::routing::{
     domain::ResolvesDomain,
     error_cause::{CanisterError, ClientError, ERROR_CONTEXT},
 };
+
+/// Returns the port of the request's authority, if it has one.
+///
+/// [`extract_authority`] strips the port, this one looks at the same source
+/// (`X-Forwarded-Host`, then the URI, then `Host`) and returns only the port.
+pub fn authority_port(uri: &Uri, headers: &HeaderMap) -> Option<u16> {
+    let parse = |x: &str| x.parse::<Authority>().ok()?.port_u16();
+
+    if let Some(v) = headers.get(X_FORWARDED_HOST).and_then(|x| x.to_str().ok()) {
+        return parse(v);
+    }
+
+    if let Some(v) = uri.authority() {
+        return v.port_u16();
+    }
+
+    parse(headers.get(HOST)?.to_str().ok()?)
+}
 
 #[derive(Clone, new)]
 pub struct ValidateState {
@@ -145,7 +167,7 @@ fn canister_id_from_referer_query_params(url: &Url) -> Option<Principal> {
 mod test {
     use axum::{Router, body::Body, middleware::from_fn_with_state, response::Response};
     use fqdn::{Fqdn, fqdn};
-    use http::{HeaderValue, StatusCode, header::HOST};
+    use http::{HeaderName, HeaderValue, StatusCode};
     use ic_bn_lib::{
         custom_domains::flags::{DomainFlags, FLAG_PRERENDER},
         principal,
@@ -155,6 +177,45 @@ mod test {
     use crate::routing::domain::{Domain, DomainLookup};
 
     use super::*;
+
+    #[test]
+    fn test_authority_port() {
+        let port = |uri: &'static str, hdrs: &[(HeaderName, &'static str)]| {
+            let headers = hdrs
+                .iter()
+                .map(|(k, v)| (k.clone(), HeaderValue::from_static(v)))
+                .collect::<HeaderMap>();
+            authority_port(&Uri::from_static(uri), &headers)
+        };
+
+        // From the URI
+        assert_eq!(port("http://foo.bar:8443/", &[]), Some(8443));
+        assert_eq!(port("http://foo.bar/", &[(HOST, "foo.bar:1234")]), None);
+
+        // From Host
+        assert_eq!(port("/", &[(HOST, "foo.bar:8443")]), Some(8443));
+        assert_eq!(port("/", &[(HOST, "foo.bar")]), None);
+        assert_eq!(port("/", &[(HOST, "foo.bar:")]), None);
+        assert_eq!(port("/", &[]), None);
+
+        // X-Forwarded-Host takes precedence over both
+        let xfh = HeaderName::from_static("x-forwarded-host");
+        assert_eq!(
+            port(
+                "http://foo.bar:1234/",
+                &[(xfh.clone(), "foo.bar:8443"), (HOST, "foo.bar:4321")]
+            ),
+            Some(8443)
+        );
+        assert_eq!(
+            port(
+                "http://foo.bar:1234/",
+                &[(xfh.clone(), "foo.bar"), (HOST, "foo.bar:4321")]
+            ),
+            None
+        );
+        assert_eq!(port("/", &[(xfh, "foo.bar:99999")]), None);
+    }
 
     #[test]
     fn test_canister_id_from_query_params() {
@@ -402,7 +463,12 @@ mod test {
             response.extensions_mut().remove::<CanisterId>(),
             Some(CanisterId(canister_id))
         );
-        assert!(response.extensions_mut().remove::<Arc<RequestCtx>>().is_some());
+        assert!(
+            response
+                .extensions_mut()
+                .remove::<Arc<RequestCtx>>()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -414,7 +480,12 @@ mod test {
         assert_eq!(seen.canister_id, None);
         // Context is still injected even without a canister id
         let mut response = seen.response;
-        assert!(response.extensions_mut().remove::<Arc<RequestCtx>>().is_some());
+        assert!(
+            response
+                .extensions_mut()
+                .remove::<Arc<RequestCtx>>()
+                .is_some()
+        );
         assert_eq!(response.extensions_mut().remove::<CanisterId>(), None);
     }
 
@@ -431,7 +502,11 @@ mod test {
     #[tokio::test]
     async fn test_middleware_flags_injected() {
         let flags = DomainFlags::new([FLAG_PRERENDER]);
-        let st = ValidateState::new(Arc::new(TestResolver(Some(lookup(None, Some(flags))))), false, false);
+        let st = ValidateState::new(
+            Arc::new(TestResolver(Some(lookup(None, Some(flags))))),
+            false,
+            false,
+        );
 
         let seen = run(st, request("known.example.com", "/")).await.unwrap();
         assert_eq!(seen.flags, Some(flags));
@@ -451,7 +526,11 @@ mod test {
         assert_eq!(seen.canister_id, None);
 
         // Enabled -> picked up
-        let st = ValidateState::new(Arc::new(TestResolver(Some(lookup(None, None)))), true, false);
+        let st = ValidateState::new(
+            Arc::new(TestResolver(Some(lookup(None, None)))),
+            true,
+            false,
+        );
         let seen = run(
             st.clone(),
             request("known.example.com", &format!("/?canisterId={canister_id}")),
@@ -482,8 +561,10 @@ mod test {
         );
 
         let mut req = request("known.example.com", "/?canisterId=aaaaa-aa");
-        req.headers_mut()
-            .insert(REFERER, HeaderValue::from_static("http://aaaaa-aa.foo.bar/"));
+        req.headers_mut().insert(
+            REFERER,
+            HeaderValue::from_static("http://aaaaa-aa.foo.bar/"),
+        );
 
         let seen = run(st, req).await.unwrap();
         assert_eq!(seen.canister_id, Some(CanisterId(from_domain)));
@@ -492,7 +573,11 @@ mod test {
     #[tokio::test]
     async fn test_middleware_canister_id_from_referer() {
         let canister_id = principal!("s6hwe-laaaa-aaaab-qaeba-cai");
-        let st = ValidateState::new(Arc::new(TestResolver(Some(lookup(None, None)))), false, true);
+        let st = ValidateState::new(
+            Arc::new(TestResolver(Some(lookup(None, None)))),
+            false,
+            true,
+        );
 
         // From the referer host
         let mut req = request("known.example.com", "/");
@@ -611,11 +696,7 @@ mod test {
 
         let ctx = ERROR_CONTEXT
             .scope(std::cell::RefCell::default(), async {
-                let _ = run(
-                    state(Some(canister_id)),
-                    request("known.example.com", "/"),
-                )
-                .await;
+                let _ = run(state(Some(canister_id)), request("known.example.com", "/")).await;
 
                 ERROR_CONTEXT.with(|x| x.borrow().clone())
             })

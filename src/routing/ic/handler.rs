@@ -21,6 +21,7 @@ use crate::routing::{
         IcResponseStatus,
         http_service::{CONTEXT, Context},
     },
+    middleware::validate::authority_port,
 };
 
 /// Whether a response can be served on a domain that requires verification
@@ -78,13 +79,18 @@ pub async fn handler(
         }
     };
 
-    // Always send the authority as the Host header to the canister:
+    // Always send the authority (with its port, if any) as the Host header to the canister:
     // - HTTP/2 requests might lack it, but canisters might expect it to be present
     // - The authority could come from somewhere else than Host (`:authority`, absolute-form URI
     //   or `X-Forwarded-Host`). The canister must see the same host that was used to pick it,
     //   apply the policies and key the cache. Otherwise it could produce a response for some other
     //   host, which would then be cached and served for this one.
-    match HeaderValue::from_maybe_shared(Bytes::from(ctx.authority.to_string())) {
+    let host = authority_port(&parts.uri, &parts.headers).map_or_else(
+        || ctx.authority.to_string(),
+        |port| format!("{}:{port}", ctx.authority),
+    );
+
+    match HeaderValue::from_maybe_shared(Bytes::from(host)) {
         Ok(v) => {
             parts.headers.insert(HOST, v);
         }
