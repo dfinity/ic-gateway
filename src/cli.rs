@@ -587,7 +587,8 @@ pub struct CacheConfig {
     /// `Cache-Control: private` or `s-maxage` (the shared TTL isn't supported) are never cached,
     /// and neither are the responses to requests with credentials unless they're marked with
     /// `Cache-Control: public`. Unless `--cache-disregard-cache-control` is set, `no-store` & `no-cache`
-    /// are honored anywhere in the `Cache-Control` headers.
+    /// are honored anywhere in the `Cache-Control` headers, and responses are cached only if they have
+    /// at most one `max-age`, lowercase, in the first `Cache-Control` header and with a plain number.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 

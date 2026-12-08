@@ -103,16 +103,22 @@ fn cache_control_directives(v: &str) -> Option<Vec<(&str, Option<&str>)>> {
 ///   shareable with `Cache-Control: public`. They're served only to the requests with credentials
 ///   too, see [`KeyExtractorCanister`].
 ///
-/// If `Cache-Control` is obeyed, then `no-store` & `no-cache` responses aren't stored either.
-/// The cache itself checks them too, but it looks only at the first recognized directive of the
-/// first header, so e.g. `max-age=60, no-store` would be stored for 60 seconds.
+/// If `Cache-Control` is obeyed, then these responses aren't stored either:
+/// - `no-store` & `no-cache` ones
+/// - Ones with a `max-age` that the cache would get wrong
+///
+/// The cache itself checks these directives, but only in the first header, case-sensitively and
+/// up to the first one it recognizes. So e.g. `max-age=60, no-store`, `public, MAX-AGE=0` or
+/// `max-age=0` in a second header would be stored for 60 or the default number of seconds.
 fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_control: bool) -> bool {
     if headers.contains_key(SET_COOKIE) || headers.contains_key(VARY) {
         return false;
     }
 
     let mut public = false;
-    for v in headers.get_all(CACHE_CONTROL) {
+    let mut max_age_seen = false;
+
+    for (i, v) in headers.get_all(CACHE_CONTROL).iter().enumerate() {
         // We can't tell if it's private if we can't parse it
         let Some(directives) = v.to_str().ok().and_then(cache_control_directives) else {
             return false;
@@ -128,6 +134,20 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
                 && (name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache"))
             {
                 return false;
+            }
+
+            // The cache only gets `max-age` right if it's the only one, in the first header,
+            // lowercase and with a plain number
+            if obey_cache_control && name.eq_ignore_ascii_case("max-age") {
+                if max_age_seen
+                    || i > 0
+                    || name != "max-age"
+                    || arg.and_then(|x| x.parse::<u64>().ok()).is_none()
+                {
+                    return false;
+                }
+
+                max_age_seen = true;
             }
 
             // It takes no argument, so e.g. `public=0` isn't a permission
@@ -340,7 +360,7 @@ mod test {
     use candid::{CandidType, Decode, Encode};
     use http::{
         HeaderValue, Uri,
-        header::{CONTENT_TYPE, HOST},
+        header::{CONTENT_TYPE, FORWARDED, HOST},
     };
     use http_body_util::{BodyExt, Full};
     use ic_bn_lib::{
@@ -377,8 +397,8 @@ mod test {
     /// The headers of the canister's response depend on the path.
     #[derive(Debug, Default)]
     struct CanisterClient {
-        /// URL, Host & X-Forwarded-Host headers of each request
-        requests: Mutex<Vec<(String, Option<String>, Option<String>)>>,
+        /// URL & headers of each request
+        requests: Mutex<Vec<(String, Vec<(String, String)>)>>,
     }
 
     impl CanisterClient {
@@ -391,24 +411,23 @@ mod test {
                 .count()
         }
 
-        fn hosts(&self, url: &str) -> Vec<Option<String>> {
+        /// Value of the given header in each request for the URL
+        fn header(&self, url: &str, name: &str) -> Vec<Option<String>> {
             self.requests
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|x| x.0 == url)
-                .map(|x| x.1.clone())
+                .map(|x| {
+                    x.1.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.clone())
+                })
                 .collect()
         }
 
-        fn forwarded_hosts(&self, url: &str) -> Vec<Option<String>> {
-            self.requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|x| x.0 == url)
-                .map(|x| x.2.clone())
-                .collect()
+        fn hosts(&self, url: &str) -> Vec<Option<String>> {
+            self.header(url, "host")
         }
     }
 
@@ -422,18 +441,10 @@ mod test {
             };
 
             let request = Decode!(&arg, CanisterRequest).unwrap();
-            let header = |name: &str| {
-                request
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.clone())
-            };
-            let (host, forwarded_host) = (header("host"), header("x-forwarded-host"));
             self.requests
                 .lock()
                 .unwrap()
-                .push((request.url.clone(), host, forwarded_host));
+                .push((request.url.clone(), request.headers.clone()));
 
             let headers = match request.url.as_str() {
                 "/set-cookie" => vec![("set-cookie", "session=secret")],
@@ -442,6 +453,7 @@ mod test {
                 "/public" => vec![("cache-control", "public, max-age=60")],
                 "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
                 "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
+                "/upper-max-age" => vec![("cache-control", "public, MAX-AGE=0")],
                 _ => vec![],
             };
 
@@ -538,9 +550,27 @@ mod test {
         )
         .await;
         assert_eq!(client.hosts("/host4"), vec![Some(host.clone())]);
-        assert_eq!(client.forwarded_hosts("/host2"), vec![Some(host.clone())]);
-        assert_eq!(client.forwarded_hosts("/host4"), vec![Some(host.clone())]);
-        assert_eq!(client.forwarded_hosts("/host1"), vec![None]);
+        for (path, value) in [
+            ("/host1", None),
+            ("/host2", Some(host.clone())),
+            ("/host4", Some(host.clone())),
+        ] {
+            assert_eq!(
+                client.header(path, "x-forwarded-host"),
+                vec![value],
+                "{path}"
+            );
+        }
+
+        // The `Forwarded` header isn't passed at all
+        get(
+            &mut router,
+            &format!("http://{host}/host5"),
+            &[(FORWARDED, "host=evil.example;proto=https")],
+        )
+        .await;
+        assert_eq!(client.hosts("/host5"), vec![Some(host.clone())]);
+        assert_eq!(client.header("/host5", "forwarded"), vec![None]);
 
         // The port is kept, whichever source the authority came from
         let host_port = format!("{host}:8443");
@@ -612,6 +642,12 @@ mod test {
         assert_eq!(client.calls("/public-no-store"), 2);
         assert_eq!(client.calls("/max-age-no-store"), 2);
 
+        // So is `max-age` that the cache wouldn't recognize
+        for _ in 0..2 {
+            get(&mut router, &url("/upper-max-age"), &[]).await;
+        }
+        assert_eq!(client.calls("/upper-max-age"), 2);
+
         // Responses that set cookies, are private or vary on request headers are never stored
         for path in ["/set-cookie", "/private", "/vary"] {
             for _ in 0..2 {
@@ -672,6 +708,8 @@ mod test {
             for h in [
                 headers(&[(CACHE_CONTROL, "public")]),
                 headers(&[(CACHE_CONTROL, "max-age=60, PUBLIC")]),
+                headers(&[(CACHE_CONTROL, "public, max-age = 60")]),
+                headers(&[(CACHE_CONTROL, "max-age=60"), (CACHE_CONTROL, "public")]),
                 headers(&[(CACHE_CONTROL, "ext=\"a, private\", public")]),
                 headers(&[(CACHE_CONTROL, "ext=\"a\\\", private\", public")]),
             ] {
@@ -696,8 +734,9 @@ mod test {
             assert!(!is_shared_cacheable(&h, true, true), "{h:?}");
         }
 
-        // `no-store` & `no-cache` anywhere prevent storing if `Cache-Control` is obeyed,
-        // the cache itself would only look at the first recognized directive
+        // `no-store` & `no-cache` anywhere, or a `max-age` that the cache would get wrong, prevent
+        // storing if `Cache-Control` is obeyed. The cache itself only looks at the first header,
+        // case-sensitively and up to the first directive it recognizes.
         for h in [
             headers(&[(CACHE_CONTROL, "no-store")]),
             headers(&[(CACHE_CONTROL, "public, max-age=60, no-store")]),
@@ -706,6 +745,13 @@ mod test {
                 (CACHE_CONTROL, "public, max-age=60"),
                 (CACHE_CONTROL, "no-store"),
             ]),
+            headers(&[(CACHE_CONTROL, "public, MAX-AGE=0")]),
+            headers(&[(CACHE_CONTROL, "public, Max-Age=60")]),
+            headers(&[(CACHE_CONTROL, "public"), (CACHE_CONTROL, "max-age=0")]),
+            headers(&[(CACHE_CONTROL, "public, max-age=60, max-age=0")]),
+            headers(&[(CACHE_CONTROL, "public, max-age=\"60\"")]),
+            headers(&[(CACHE_CONTROL, "public, max-age=abc")]),
+            headers(&[(CACHE_CONTROL, "public, max-age")]),
         ] {
             for credentials in [false, true] {
                 assert!(!is_shared_cacheable(&h, credentials, true), "{h:?}");

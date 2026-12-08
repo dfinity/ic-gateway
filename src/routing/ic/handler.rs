@@ -6,7 +6,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header::HOST};
+use http::{
+    HeaderValue, StatusCode,
+    header::{FORWARDED, HOST},
+};
 use ic_bn_lib::http::{
     Error as HttpError,
     body::buffer_body,
@@ -103,6 +106,10 @@ pub async fn handler(
         parts.headers.remove(HOST);
         parts.headers.remove(X_FORWARDED_HOST);
     }
+
+    // The gateway doesn't use the RFC 7239 `Forwarded` header, so its `host` would also be
+    // an unchecked host for the canister. The client's IP is passed in `X-Real-IP` instead.
+    parts.headers.remove(FORWARDED);
 
     let verify = state.verify_response && ctx.verify;
 
