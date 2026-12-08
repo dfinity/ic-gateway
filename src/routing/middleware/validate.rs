@@ -12,7 +12,6 @@ use fqdn::FQDN;
 use http::{
     HeaderMap, Uri,
     header::{HOST, REFERER},
-    uri::Authority,
 };
 use ic_bn_lib::http::{extract_authority, headers::X_FORWARDED_HOST};
 use url::{Url, form_urlencoded};
@@ -28,17 +27,28 @@ use crate::routing::{
 /// [`extract_authority`] strips the port, this one looks at the same source
 /// (`X-Forwarded-Host`, then the URI, then `Host`) and returns only the port.
 pub fn authority_port(uri: &Uri, headers: &HeaderMap) -> Option<u16> {
-    let parse = |x: &str| x.parse::<Authority>().ok()?.port_u16();
-
     if let Some(v) = headers.get(X_FORWARDED_HOST).and_then(|x| x.to_str().ok()) {
-        return parse(v);
+        return host_port(v);
     }
 
     if let Some(v) = uri.authority() {
         return v.port_u16();
     }
 
-    parse(headers.get(HOST)?.to_str().ok()?)
+    host_port(headers.get(HOST)?.to_str().ok()?)
+}
+
+/// Returns the port that follows the host in the `host:port` string, if it's a valid one.
+/// Mirrors how `extract_host` finds the host, so that e.g. for `foo.bar:443@evil.example`
+/// it doesn't return the port of a different host.
+fn host_port(v: &str) -> Option<u16> {
+    let rest = if v.starts_with('[') {
+        &v[v.find(']')? + 1..]
+    } else {
+        v
+    };
+
+    rest.split_once(':')?.1.parse().ok()
 }
 
 #[derive(Clone, new)]
@@ -214,7 +224,14 @@ mod test {
             ),
             None
         );
-        assert_eq!(port("/", &[(xfh, "foo.bar:99999")]), None);
+        assert_eq!(port("/", &[(xfh.clone(), "foo.bar:99999")]), None);
+
+        // The port must follow the host that `extract_host` picks
+        assert_eq!(port("/", &[(xfh, "foo.bar:443@evil.example:8443")]), None);
+        assert_eq!(port("/", &[(HOST, "foo.bar:443@evil.example")]), None);
+        assert_eq!(port("/", &[(HOST, "[::1]:8443")]), Some(8443));
+        assert_eq!(port("/", &[(HOST, "[::1]")]), None);
+        assert_eq!(port("/", &[(HOST, "[::1:8443")]), None);
     }
 
     #[test]
@@ -624,12 +641,16 @@ mod test {
 
         use ic_bn_lib::http::cache::CacheBuilder;
 
-        use crate::routing::middleware::cache::{self, KeyExtractorCanister};
+        use crate::routing::middleware::cache::{self, KeyExtractorCanister, UncacheableKeys};
 
         let canister_a = principal!("s6hwe-laaaa-aaaab-qaeba-cai");
         let canister_b = principal!("rwlgt-iiaaa-aaaaa-aaaaa-cai");
 
-        let cache = Arc::new(CacheBuilder::new(KeyExtractorCanister).build().unwrap());
+        let cache = Arc::new(
+            CacheBuilder::new_with_bypasser(KeyExtractorCanister, UncacheableKeys::default())
+                .build()
+                .unwrap(),
+        );
 
         // Upstream that returns the canister id it was asked for
         let fetches = Arc::new(AtomicUsize::new(0));

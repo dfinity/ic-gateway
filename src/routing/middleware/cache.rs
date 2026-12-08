@@ -2,6 +2,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
+use derive_new::new;
 use http::{
     HeaderMap, HeaderName, Method, StatusCode,
     header::{
@@ -18,7 +20,12 @@ use http::{
     },
 };
 use http_body::{Body as _, Frame, SizeHint};
-use ic_bn_lib::http::cache::{Cache, CacheError, CacheStatus, KeyExtractor, KeyExtractorUriRange};
+use ic_bn_lib::http::cache::{
+    Bypasser, Cache, CacheError, CacheStatus, CustomBypassReason, KeyExtractor,
+    KeyExtractorUriRange,
+};
+use moka::sync::Cache as MokaCache;
+use strum::{Display, IntoStaticStr};
 use tracing::warn;
 
 use crate::routing::{
@@ -30,6 +37,13 @@ use crate::routing::{
     },
 };
 
+/// Max number of cache keys to remember as uncacheable
+const UNCACHEABLE_KEYS_MAX: u64 = 100_000;
+
+/// For how long to remember a cache key as uncacheable.
+/// It's refreshed with each uncacheable response for that key.
+const UNCACHEABLE_KEYS_TTL: Duration = Duration::from_secs(60);
+
 /// Request headers that carry the client's credentials,
 /// so the canister's response to such a request might be specific to that client.
 const CREDENTIAL_HEADERS: [HeaderName; 4] = [AUTHORIZATION, COOKIE, X_OC_JWT, X_OC_API_KEY];
@@ -39,12 +53,15 @@ fn has_credentials(headers: &HeaderMap) -> bool {
     CREDENTIAL_HEADERS.iter().any(|x| headers.contains_key(x))
 }
 
-/// Returns the names of the directives in the `Cache-Control` header value.
+/// Returns the directives in the `Cache-Control` header value as names with optional arguments.
 /// Commas inside of quoted strings (e.g. `private="set-cookie, foo"`) don't separate directives.
 /// Returns `None` if a quoted string isn't terminated.
-fn cache_control_directives(v: &str) -> Option<Vec<&str>> {
-    fn name(directive: &str) -> &str {
-        directive.split('=').next().unwrap_or_default().trim()
+fn cache_control_directives(v: &str) -> Option<Vec<(&str, Option<&str>)>> {
+    fn name(directive: &str) -> (&str, Option<&str>) {
+        directive.split_once('=').map_or_else(
+            || (directive.trim(), None),
+            |(k, v)| (k.trim(), Some(v.trim())),
+        )
     }
 
     let mut names = vec![];
@@ -101,7 +118,8 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
             return false;
         };
 
-        for name in directives {
+        for (name, arg) in directives {
+            // With or without an argument
             if name.eq_ignore_ascii_case("private") || name.eq_ignore_ascii_case("s-maxage") {
                 return false;
             }
@@ -112,7 +130,8 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
                 return false;
             }
 
-            if name.eq_ignore_ascii_case("public") {
+            // It takes no argument, so e.g. `public=0` isn't a permission
+            if name.eq_ignore_ascii_case("public") && arg.is_none() {
                 public = true;
             }
         }
@@ -153,8 +172,58 @@ impl KeyExtractor for KeyExtractorCanister {
     }
 }
 
+/// Reason for bypassing the cache
+#[derive(Debug, Clone, PartialEq, Eq, Display, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub enum BypassReason {
+    /// A recent response for the same key couldn't be stored
+    Uncacheable,
+}
+
+impl CustomBypassReason for BypassReason {}
+
+/// Cache keys whose recent responses couldn't be stored (see [`is_shared_cacheable`]).
+///
+/// The cache serializes the concurrent requests for a key that's not cached yet, so that only one
+/// of them reaches the canister and populates the cache. If the response can't be stored, they'd
+/// all just wait for each other, so the requests for these keys bypass the cache instead.
+/// A key is forgotten as soon as a response for it can be stored.
+#[derive(Clone, Debug)]
+pub struct UncacheableKeys(MokaCache<<KeyExtractorCanister as KeyExtractor>::Key, ()>);
+
+impl Default for UncacheableKeys {
+    fn default() -> Self {
+        Self(
+            MokaCache::builder()
+                .max_capacity(UNCACHEABLE_KEYS_MAX)
+                .time_to_live(UNCACHEABLE_KEYS_TTL)
+                .build(),
+        )
+    }
+}
+
+impl Bypasser for UncacheableKeys {
+    type BypassReason = BypassReason;
+
+    fn bypass<T>(&self, req: &Request<T>) -> Result<Option<Self::BypassReason>, CacheError> {
+        // Only GET is cached, and the cache itself deals with the requests it can't make a key for
+        if req.method() != Method::GET {
+            return Ok(None);
+        }
+
+        let Ok(key) = KeyExtractorCanister.extract(req) else {
+            return Ok(None);
+        };
+
+        Ok(self
+            .0
+            .contains_key(&key)
+            .then_some(BypassReason::Uncacheable))
+    }
+}
+
 pub async fn middleware(
-    State(cache): State<Arc<Cache<KeyExtractorCanister>>>,
+    State(cache): State<Arc<Cache<KeyExtractorCanister, UncacheableKeys>>>,
     request: Request,
     next: Next,
 ) -> Result<impl IntoResponse, ErrorCause> {
@@ -167,7 +236,7 @@ pub async fn middleware(
 
     // Log edge cases when we get entries with negative TTL (caching issues)
     if let Some(CacheStatus::Hit(v) | CacheStatus::Miss(v)) =
-        response.extensions().get::<CacheStatus>()
+        response.extensions().get::<CacheStatus<BypassReason>>()
         && *v < 0
     {
         warn!("Caching TTL is < 0: {v} (URL {url})");
@@ -201,6 +270,14 @@ impl http_body::Body for UnsizedBody {
     }
 }
 
+/// State for [`shared_cacheable_middleware`]
+#[derive(Clone, new)]
+pub struct SharedCacheableState {
+    /// Whether the cache obeys `Cache-Control`
+    obey_cache_control: bool,
+    uncacheable: UncacheableKeys,
+}
+
 /// Keeps the responses that must not be shared (see [`is_shared_cacheable`]) out of the cache.
 /// Must run right inside of the cache layer.
 ///
@@ -208,9 +285,10 @@ impl http_body::Body for UnsizedBody {
 /// unknown body size, so the body of such responses is wrapped to hide its size.
 /// The `Content-Length` header is then set explicitly, so the client gets the same response.
 ///
-/// The state is whether the cache obeys `Cache-Control`.
+/// The keys of such responses are remembered, so that the next requests for them bypass the cache,
+/// see [`UncacheableKeys`].
 pub async fn shared_cacheable_middleware(
-    State(obey_cache_control): State<bool>,
+    State(state): State<SharedCacheableState>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -220,13 +298,25 @@ pub async fn shared_cacheable_middleware(
     }
 
     let credentials = has_credentials(request.headers());
+    let key = KeyExtractorCanister.extract(&request).ok();
     let response = next.run(request).await;
 
     // Only successful responses are cached
-    if !response.status().is_success()
-        || is_shared_cacheable(response.headers(), credentials, obey_cache_control)
-    {
+    if !response.status().is_success() {
         return response;
+    }
+
+    if is_shared_cacheable(response.headers(), credentials, state.obey_cache_control) {
+        // Let the requests for this key use the cache again
+        if let Some(k) = &key {
+            state.uncacheable.0.invalidate(k);
+        }
+
+        return response;
+    }
+
+    if let Some(k) = key {
+        state.uncacheable.0.insert(k, ());
     }
 
     let (mut parts, body) = response.into_parts();
@@ -264,6 +354,9 @@ mod test {
     use serde::Deserialize;
     use tower::Service;
 
+    use axum::middleware::from_fn_with_state;
+    use ic_bn_lib::http::cache::{CacheBuilder, CacheBypassReason};
+
     use super::*;
     use crate::test::{generate_response, setup_test_router_with_http_client};
 
@@ -284,8 +377,8 @@ mod test {
     /// The headers of the canister's response depend on the path.
     #[derive(Debug, Default)]
     struct CanisterClient {
-        /// URL & Host header of each request
-        requests: Mutex<Vec<(String, Option<String>)>>,
+        /// URL, Host & X-Forwarded-Host headers of each request
+        requests: Mutex<Vec<(String, Option<String>, Option<String>)>>,
     }
 
     impl CanisterClient {
@@ -307,6 +400,16 @@ mod test {
                 .map(|x| x.1.clone())
                 .collect()
         }
+
+        fn forwarded_hosts(&self, url: &str) -> Vec<Option<String>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| x.0 == url)
+                .map(|x| x.2.clone())
+                .collect()
+        }
     }
 
     #[async_trait]
@@ -319,15 +422,18 @@ mod test {
             };
 
             let request = Decode!(&arg, CanisterRequest).unwrap();
-            let host = request
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-                .map(|(_, v)| v.clone());
+            let header = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            };
+            let (host, forwarded_host) = (header("host"), header("x-forwarded-host"));
             self.requests
                 .lock()
                 .unwrap()
-                .push((request.url.clone(), host));
+                .push((request.url.clone(), host, forwarded_host));
 
             let headers = match request.url.as_str() {
                 "/set-cookie" => vec![("set-cookie", "session=secret")],
@@ -418,6 +524,23 @@ mod test {
         for path in ["/host1", "/host2", "/host3"] {
             assert_eq!(client.hosts(path), vec![Some(host.clone())], "{path}");
         }
+
+        // X-Forwarded-Host is passed only if the client sent it, and with the same value as Host.
+        // Here the authority is resolved from the part before `:` (`extract_host`), while
+        // the canister could read the header as pointing to `evil.example`.
+        get(
+            &mut router,
+            "/host4",
+            &[
+                (HOST, "evil.example"),
+                (X_FORWARDED_HOST, &format!("{host}:443@evil.example")),
+            ],
+        )
+        .await;
+        assert_eq!(client.hosts("/host4"), vec![Some(host.clone())]);
+        assert_eq!(client.forwarded_hosts("/host2"), vec![Some(host.clone())]);
+        assert_eq!(client.forwarded_hosts("/host4"), vec![Some(host.clone())]);
+        assert_eq!(client.forwarded_hosts("/host1"), vec![None]);
 
         // The port is kept, whichever source the authority came from
         let host_port = format!("{host}:8443");
@@ -564,6 +687,10 @@ mod test {
             // Directives in quoted strings don't count
             headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a, public, b\"")]),
             headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a\\\", public, b\"")]),
+            // `public` takes no argument
+            headers(&[(CACHE_CONTROL, "public=0")]),
+            headers(&[(CACHE_CONTROL, "max-age=60, public=\"false\"")]),
+            headers(&[(CACHE_CONTROL, "public=")]),
         ] {
             assert!(is_shared_cacheable(&h, false, true), "{h:?}");
             assert!(!is_shared_cacheable(&h, true, true), "{h:?}");
@@ -588,20 +715,88 @@ mod test {
         }
     }
 
+    /// Requests for keys whose responses can't be stored bypass the cache, so that they don't wait
+    /// for each other on the cache's lock. Once the response becomes cacheable, they use it again.
+    #[tokio::test]
+    async fn test_uncacheable_keys_bypass_cache() {
+        let uncacheable = UncacheableKeys::default();
+        let cache = Arc::new(
+            CacheBuilder::new_with_bypasser(KeyExtractorCanister, uncacheable.clone())
+                .build()
+                .unwrap(),
+        );
+
+        let cache_control = Arc::new(Mutex::new("private"));
+        let cache_control_handler = cache_control.clone();
+        let mut router = Router::new()
+            .fallback(move || {
+                let cc = *cache_control_handler.lock().unwrap();
+                async move { ([(CACHE_CONTROL, cc)], "hello") }
+            })
+            .layer(from_fn_with_state(
+                SharedCacheableState::new(true, uncacheable),
+                shared_cacheable_middleware,
+            ))
+            .layer(from_fn_with_state(cache, middleware));
+
+        let mut status = async || {
+            let req = Request::builder()
+                .uri("http://foo.example/page")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.extensions()
+                .get::<CacheStatus<BypassReason>>()
+                .cloned()
+                .unwrap()
+        };
+
+        // The first response can't be stored, so the cache doesn't store it...
+        assert_eq!(
+            status().await,
+            CacheStatus::Bypass(CacheBypassReason::SizeUnknown)
+        );
+        // ...and the next requests don't go through the cache at all
+        for _ in 0..2 {
+            assert_eq!(
+                status().await,
+                CacheStatus::Bypass(CacheBypassReason::Custom(BypassReason::Uncacheable))
+            );
+        }
+
+        // Once the response becomes cacheable, the key is forgotten and it gets cached
+        *cache_control.lock().unwrap() = "max-age=60";
+        assert_eq!(
+            status().await,
+            CacheStatus::Bypass(CacheBypassReason::Custom(BypassReason::Uncacheable))
+        );
+        assert!(matches!(status().await, CacheStatus::Miss(_)));
+        assert!(matches!(status().await, CacheStatus::Hit(_)));
+    }
+
     #[test]
     fn test_cache_control_directives() {
-        assert_eq!(cache_control_directives(""), Some(vec![""]));
+        assert_eq!(cache_control_directives(""), Some(vec![("", None)]));
         assert_eq!(
-            cache_control_directives("public, max-age=60,no-store"),
-            Some(vec!["public", "max-age", "no-store"])
+            cache_control_directives("public, max-age = 60,no-store, x="),
+            Some(vec![
+                ("public", None),
+                ("max-age", Some("60")),
+                ("no-store", None),
+                ("x", Some(""))
+            ])
         );
         assert_eq!(
             cache_control_directives("private=\"set-cookie, foo\", max-age=60"),
-            Some(vec!["private", "max-age"])
+            Some(vec![
+                ("private", Some("\"set-cookie, foo\"")),
+                ("max-age", Some("60"))
+            ])
         );
         assert_eq!(
             cache_control_directives("ext=\"a\\\", public\", b"),
-            Some(vec!["ext", "b"])
+            Some(vec![("ext", Some("\"a\\\", public\"")), ("b", None)])
         );
         assert_eq!(cache_control_directives("ext=\"a, public"), None);
         assert_eq!(cache_control_directives("ext=\"a\\\""), None);

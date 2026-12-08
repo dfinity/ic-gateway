@@ -8,7 +8,10 @@ use axum::{
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header::HOST};
 use ic_bn_lib::http::{
-    Error as HttpError, body::buffer_body, headers::X_REQUEST_ID, middleware::RequestId,
+    Error as HttpError,
+    body::buffer_body,
+    headers::{X_FORWARDED_HOST, X_REQUEST_ID},
+    middleware::RequestId,
     server::conn::ConnInfo,
 };
 use ic_http_gateway_protocol::{CanisterRequest, HttpGatewayClient, HttpGatewayRequestArgs};
@@ -85,18 +88,20 @@ pub async fn handler(
     //   or `X-Forwarded-Host`). The canister must see the same host that was used to pick it,
     //   apply the policies and key the cache. Otherwise it could produce a response for some other
     //   host, which would then be cached and served for this one.
+    // For the same reason `X-Forwarded-Host`, if the client sent one, gets the same value.
     let host = authority_port(&parts.uri, &parts.headers).map_or_else(
         || ctx.authority.to_string(),
         |port| format!("{}:{port}", ctx.authority),
     );
 
-    match HeaderValue::from_maybe_shared(Bytes::from(host)) {
-        Ok(v) => {
-            parts.headers.insert(HOST, v);
+    if let Ok(v) = HeaderValue::from_maybe_shared(Bytes::from(host)) {
+        if parts.headers.contains_key(X_FORWARDED_HOST) {
+            parts.headers.insert(X_FORWARDED_HOST, v.clone());
         }
-        Err(_) => {
-            parts.headers.remove(HOST);
-        }
+        parts.headers.insert(HOST, v);
+    } else {
+        parts.headers.remove(HOST);
+        parts.headers.remove(X_FORWARDED_HOST);
     }
 
     let verify = state.verify_response && ctx.verify;

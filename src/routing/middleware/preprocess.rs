@@ -134,10 +134,7 @@ mod test {
                 })
                 .layer(from_fn_with_state(Arc::new(state), middleware));
 
-            let mut req = Request::builder()
-                .uri(path)
-                .body(Body::empty())
-                .unwrap();
+            let mut req = Request::builder().uri(path).body(Body::empty()).unwrap();
             if let Some(v) = ua {
                 req.headers_mut()
                     .insert(USER_AGENT, HeaderValue::from_str(v).unwrap());
@@ -151,7 +148,8 @@ mod test {
         let mut resp = run(PreprocessState::new(None, false), None, "/health").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
-            resp.extensions_mut().remove::<(&str, Option<RequestType>)>(),
+            resp.extensions_mut()
+                .remove::<(&str, Option<RequestType>)>(),
             Some(("req", Some(RequestType::Health)))
         );
         let ctx = resp.extensions_mut().remove::<ErrorContext>().unwrap();

@@ -141,11 +141,7 @@ mod test {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let resp = run(
-            ctx(fqdn!("icp0.io"), false),
-            Some(principal!(CANISTER_APP)),
-        )
-        .await;
+        let resp = run(ctx(fqdn!("icp0.io"), false), Some(principal!(CANISTER_APP))).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
