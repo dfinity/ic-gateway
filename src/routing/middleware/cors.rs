@@ -15,9 +15,9 @@ use http::{
     header::{
         ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
-        ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
-        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DNT, HOST, HeaderName,
-        HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, ORIGIN, RANGE, USER_AGENT, VARY,
+        ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD, CACHE_CONTROL, CONTENT_LENGTH,
+        CONTENT_RANGE, CONTENT_TYPE, COOKIE, DNT, HeaderName, HeaderValue, IF_MODIFIED_SINCE,
+        IF_NONE_MATCH, ORIGIN, RANGE, USER_AGENT, VARY,
     },
     uri::PathAndQuery,
 };
@@ -146,13 +146,16 @@ impl CorsStateHttp {
     /// one `Origin` and `Access-Control-Request-Method`) without a body. How the canister answers
     /// anything else says nothing about how it answers real preflights.
     ///
-    /// The verdict is scoped to everything about the preflight that the client controls and the
-    /// canister sees: the host, the path & query and the preflight headers (`Origin`,
-    /// `Access-Control-Request-Method` & `-Headers`). It is also scoped to the verification mode,
-    /// so that a verdict based on an unverified response doesn't apply to the verified ones.
-    /// So the verdict is reused only for identical preflights. Otherwise a client could get
-    /// a preflight rejected by the canister (e.g. with an origin, method or query that it doesn't
-    /// allow) and make the gateway answer everyone's preflights to that URL with its default response.
+    /// The verdict is scoped to everything about the preflight that the canister sees: the authority
+    /// that picked it, the path & query and all the headers that are forwarded to it (including
+    /// e.g. `Origin`, `Access-Control-Request-*`, `Host`, `Authorization` and `X-Real-IP`, which
+    /// is set by the gateway). It is also scoped to the verification mode, so that a verdict based
+    /// on an unverified response doesn't apply to the verified ones.
+    /// So the verdict is reused only for identical preflights, which the canister would answer
+    /// the same way anyway. Otherwise a client could get a preflight rejected by the canister
+    /// (e.g. with an origin, method, query or credentials that it doesn't allow) and make the
+    /// gateway answer everyone's preflights to that URL with its default response.
+    /// Since the client's IP is a part of the key, the verdicts are effectively per client.
     ///
     /// The key is hashed to keep the memory usage bounded.
     fn invalid_key(&self, canister_id: CanisterId, request: &Request) -> Option<(CanisterId, u64)> {
@@ -166,15 +169,16 @@ impl CorsStateHttp {
         }
 
         let headers = request.headers();
-        let origin = single_header_value(headers, &ORIGIN)?;
-        let method = single_header_value(headers, &ACCESS_CONTROL_REQUEST_METHOD)?;
-        let all_values = |name: &HeaderName| {
-            headers
-                .get_all(name)
-                .iter()
-                .map(HeaderValue::as_bytes)
-                .collect::<Vec<_>>()
-        };
+        single_header_value(headers, &ORIGIN)?;
+        single_header_value(headers, &ACCESS_CONTROL_REQUEST_METHOD)?;
+
+        // All the headers forwarded to the canister, in their order and with duplicates.
+        // The request id is unique for each request and isn't forwarded.
+        let headers = headers
+            .iter()
+            .filter(|(k, _)| *k != X_REQUEST_ID)
+            .map(|(k, v)| (k.as_str(), v.as_bytes()))
+            .collect::<Vec<_>>();
 
         // Authority that picked the canister, and the verification mode
         let ctx = request
@@ -186,11 +190,8 @@ impl CorsStateHttp {
             canister_id,
             self.hasher.hash_one((
                 ctx,
-                all_values(&HOST),
                 request.uri().path_and_query().map(PathAndQuery::as_str),
-                origin,
-                method,
-                all_values(&ACCESS_CONTROL_REQUEST_HEADERS),
+                headers,
             )),
         ))
     }
@@ -377,6 +378,7 @@ mod test {
     use tower::ServiceExt;
 
     use fqdn::fqdn;
+    use http::header::{ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION, HOST};
 
     use crate::routing::{
         RequestType,
@@ -577,6 +579,7 @@ mod test {
                     let ok = hdr.get_all(ORIGIN).iter().eq([ORIGIN_GOOD])
                         && hdr.get_all(ACCESS_CONTROL_REQUEST_METHOD).iter().count() == 1
                         && hdr.get(HOST).is_none_or(|x| x != "other.example")
+                        && !hdr.contains_key(AUTHORIZATION)
                         && req.uri().query() != Some("mode=unsupported")
                         && req
                             .into_body()
@@ -620,6 +623,11 @@ mod test {
             .headers_mut()
             .insert(HOST, hval!("other.example"));
 
+        let mut credentials = options_request(canister_id, "/api");
+        credentials
+            .headers_mut()
+            .insert(AUTHORIZATION, hval!("Bearer invalid"));
+
         for (name, req) in [
             ("bare OPTIONS", bare),
             (
@@ -638,6 +646,7 @@ mod test {
                 options_request(canister_id, "/api?mode=unsupported"),
             ),
             ("preflight for a disallowed host", other_host),
+            ("preflight with invalid credentials", credentials),
         ] {
             // Rejected by the canister, so the client gets the default preflight response
             let resp = router.clone().oneshot(req).await.unwrap();
@@ -648,11 +657,11 @@ mod test {
                 "{name}"
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
 
         // Only the well-formed preflights got a verdict
         s.invalid_canisters.run_pending_tasks();
-        assert_eq!(s.invalid_canisters.entry_count(), 3);
+        assert_eq!(s.invalid_canisters.entry_count(), 4);
 
         // The real preflights still reach the canister and get its answer
         for _ in 0..2 {
@@ -671,7 +680,7 @@ mod test {
                 "authorization"
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
 
         // The rejected preflight is now answered without asking the canister again
         let resp = router
@@ -679,7 +688,7 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
     }
 
     #[test]
@@ -691,6 +700,12 @@ mod test {
         let base = key(options_request(canister_id, "/api")).unwrap();
         // Identical preflights share the verdict
         assert_eq!(key(options_request(canister_id, "/api")), Some(base));
+
+        // The request id isn't forwarded to the canister
+        let mut req = options_request(canister_id, "/api");
+        req.headers_mut()
+            .insert(X_REQUEST_ID, hval!("f00bfb1c-0d43-4d2c-9a5a-3a1f3d3c1e0b"));
+        assert_eq!(key(req), Some(base));
 
         // Anything that differs gets its own verdict
         let mut other = vec![
@@ -710,9 +725,19 @@ mod test {
 
         other.push(key(options_request(canister_id, "/api?foo=bar")).unwrap());
 
-        let mut req = options_request(canister_id, "/api");
-        req.headers_mut().insert(HOST, hval!("other.example"));
-        other.push(key(req).unwrap());
+        // Any other forwarded header
+        for (name, value) in [
+            (HOST, "other.example"),
+            (AUTHORIZATION, "Bearer foo"),
+            (COOKIE, "session=foo"),
+            (USER_AGENT, "foo"),
+            (HeaderName::from_static("x-real-ip"), "1.2.3.4"),
+        ] {
+            let mut req = options_request(canister_id, "/api");
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+            other.push(key(req).unwrap());
+        }
 
         // Authority & verification mode
         for (authority, verify) in [
