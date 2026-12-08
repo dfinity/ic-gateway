@@ -194,6 +194,11 @@ pub struct Ic {
     #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
     pub ic_discovery_node_fetch_interval: Duration,
 
+    /// Dynamic routing mode: maximum time a single fetch of the API BN list may take,
+    /// including reading the response. A fetch that exceeds it fails and the previous list is kept.
+    #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
+    pub ic_discovery_node_fetch_timeout: Duration,
+
     /// Dynamic routing mode: EWMA alpha parameter, should be between 0.0 and 1.0.
     /// The lower the value - the higher recent observations are valued over older ones.
     #[clap(env, long, default_value = "0.5")]
@@ -575,7 +580,7 @@ pub struct Misc {
 #[derive(Args)]
 pub struct CacheConfig {
     /// Maximum size of in-memory cache in bytes. Specify a size to enable caching.
-    /// Currently the cache key is authority+path+query+range_header.
+    /// Currently the cache key is authority+path+query+range_header+canister_id+verification_mode.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 

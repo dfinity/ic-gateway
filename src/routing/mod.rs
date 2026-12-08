@@ -25,7 +25,7 @@ use ic_bn_lib::{
     health::HealthManager,
     http::{
         Client, ClientHttp,
-        cache::{CacheBuilder, KeyExtractorUriRange},
+        cache::CacheBuilder,
         middleware::{request_meta, waf::WafLayer},
         shed::{
             ShardedOptions, ShedResponse, TypeExtractor,
@@ -398,7 +398,7 @@ pub async fn setup_router(
         cli.cache
             .cache_size
             .map(|v| -> Result<_, Error> {
-                let builder = CacheBuilder::new(KeyExtractorUriRange)
+                let builder = CacheBuilder::new(cache::KeyExtractorCanister)
                     .cache_size(v)
                     .max_item_size(cli.cache.cache_max_item_size)
                     .obey_cache_control(!cli.cache.cache_disregard_cache_control)
@@ -440,36 +440,6 @@ pub async fn setup_router(
         )
     };
 
-    // Layers for the main HTTP->IC route
-    let http_layers = ServiceBuilder::new()
-        .layer(cors_http)
-        .layer(denylist_mw)
-        .layer(canister_match_mw)
-        .layer(cache_middleware);
-
-    let router_http = Router::new().fallback(
-        post(handler::handler)
-            .get(handler::handler)
-            .put(handler::handler)
-            .delete(handler::handler)
-            .patch(handler::handler)
-            .options(handler::handler)
-            .layer(http_layers)
-            .with_state(state_handler),
-    );
-
-    let validate_state = ValidateState::new(
-        domain_resolver,
-        cli.domain.domain_canister_id_from_query_params,
-        cli.domain.domain_canister_id_from_referer,
-    );
-
-    // Request type state for alternate error domain configuration
-    let request_type_state = Arc::new(PreprocessState::new(
-        cli.misc.alternate_error_domain.clone(),
-        cli.misc.disable_html_error_messages,
-    ));
-
     let prerender_mw = if cli.prerender.prerender_domains.is_empty() {
         None
     } else {
@@ -495,6 +465,62 @@ pub async fn setup_router(
         Some(from_fn_with_state(Arc::new(state), prerender::middleware))
     };
 
+    // Layers for the main HTTP->IC route.
+    // Prerendering must come after the policy layers (denylist, canister match)
+    // since it can answer the request without passing it further.
+    let http_layers = ServiceBuilder::new()
+        .layer(cors_http)
+        .layer(denylist_mw)
+        .layer(canister_match_mw)
+        .layer(option_layer(prerender_mw))
+        .layer(cache_middleware);
+
+    let router_http = Router::new().fallback(
+        post(handler::handler)
+            .get(handler::handler)
+            .put(handler::handler)
+            .delete(handler::handler)
+            .patch(handler::handler)
+            .options(handler::handler)
+            .layer(http_layers)
+            .with_state(state_handler),
+    );
+
+    let validate_state = ValidateState::new(
+        domain_resolver,
+        cli.domain.domain_canister_id_from_query_params,
+        cli.domain.domain_canister_id_from_referer,
+    );
+
+    // Request type state for alternate error domain configuration
+    let request_type_state = Arc::new(PreprocessState::new(
+        cli.misc.alternate_error_domain.clone(),
+        cli.misc.disable_html_error_messages,
+    ));
+
+    // MCP: intercepts the requests to the MCP hostname and routes them to the MCP router directly.
+    // It's placed after the protective layers (client IP resolution, logging, WAF, load shedding,
+    // concurrency limit) so that they apply to MCP too, but before the domain validation since
+    // the MCP hostname isn't one of the domains that we serve.
+    #[cfg(feature = "mcp")]
+    let mcp_mw = if let Some(v) = &cli.mcp.mcp_ii_instance {
+        use crate::mcp;
+
+        warn!(
+            "Starting MCP at {} (II {v})",
+            cli.mcp.mcp_public_url.as_ref().unwrap(),
+        );
+
+        let state = mcp::setup_mcp(&cli.mcp, ic_agent.clone(), registry, &mut *tasks)
+            .context("unable to set up MCP")?;
+
+        Some(from_fn_with_state(Arc::new(state), mcp::middleware))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "mcp"))]
+    let mcp_mw: Option<tower::layer::util::Identity> = None;
+
     // Common layers for all routes
     let common_layers = ServiceBuilder::new()
         .layer(from_fn_with_state(
@@ -516,14 +542,14 @@ pub async fn setup_router(
         .layer(metrics_mw)
         .layer(option_layer(waf_layer))
         .layer(load_shedder_system_mw)
-        .layer(from_fn_with_state(validate_state, validate::middleware))
         .layer(concurrency_limit_mw)
+        .layer(option_layer(mcp_mw))
+        .layer(from_fn_with_state(validate_state, validate::middleware))
         .layer(load_shedder_latency_mw)
         .layer(from_fn_with_state(
             Arc::new(IsBotState::default()),
             is_bot::middleware,
-        ))
-        .layer(option_layer(prerender_mw));
+        ));
 
     let api_hostname = cli.api.api_hostname.clone();
 
@@ -587,23 +613,6 @@ pub async fn setup_router(
             },
         )
         .layer(common_layers);
-
-    #[cfg(feature = "mcp")]
-    if let Some(v) = &cli.mcp.mcp_ii_instance {
-        use crate::mcp;
-
-        warn!(
-            "Starting MCP at {} (II {v})",
-            cli.mcp.mcp_public_url.as_ref().unwrap(),
-        );
-
-        let state = mcp::setup_mcp(&cli.mcp, ic_agent.clone(), registry, &mut *tasks)
-            .context("unable to set up MCP")?;
-
-        // Inject MCP middleware to the top of the chain that will intercept the calls
-        // to the MCP hostname and route them to the MCP router directly
-        router = router.layer(from_fn_with_state(Arc::new(state), mcp::middleware));
-    }
 
     #[cfg(all(target_os = "linux", feature = "sev-snp"))]
     if cli.sev_snp.sev_snp_enable {
@@ -834,6 +843,90 @@ mod test {
         assert_eq!(body, b"X".repeat(512));
     }
 
+    /// Client that records the URIs it was called with. It answers the renderer's
+    /// requests with a canned page and all the others like the IC would.
+    #[derive(Debug, Default)]
+    struct RenderRecordingClient(std::sync::Mutex<Vec<Uri>>);
+
+    #[async_trait::async_trait]
+    impl ClientHttp<Full<Bytes>> for RenderRecordingClient {
+        async fn execute(
+            &self,
+            req: http::Request<Full<Bytes>>,
+        ) -> Result<axum::response::Response, ic_bn_lib::http::Error> {
+            self.0.lock().unwrap().push(req.uri().clone());
+
+            if req.uri().host() == Some("renderer.test") {
+                return Ok(axum::response::Response::new(Body::from("prerendered")));
+            }
+
+            Ok(crate::test::generate_response(512))
+        }
+    }
+
+    /// A bot User-Agent must not let a client from a country where a canister is
+    /// denylisted get the canister's pages through the prerender path.
+    #[tokio::test]
+    async fn test_prerender_respects_denylist() {
+        // Blocked in CH & US only
+        const CANISTER_BLOCKED_CH: &str = "jgpia-yaaaa-aaaap-aalia-cai";
+        // Not in the denylist
+        const CANISTER_OK: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+
+        fn request(canister_id: &str) -> Request {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::try_from(format!("http://{canister_id}.ic0.app/page")).unwrap();
+            req.headers_mut().insert(
+                http::header::USER_AGENT,
+                HeaderValue::from_static("Googlebot/2.1 (+http://www.google.com/bot.html)"),
+            );
+            // Some Swiss IP
+            req.headers_mut()
+                .insert(X_REAL_IP, HeaderValue::from_static("77.109.180.4"));
+            let conn_info = Arc::new(ConnInfo {
+                remote_addr: Addr::Tcp(SocketAddr::from_str("127.0.0.1:12345").unwrap()),
+                ..Default::default()
+            });
+            req.extensions_mut().insert(conn_info);
+            req
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let client = Arc::new(RenderRecordingClient::default());
+        let mut tasks = TaskManager::new();
+        let (mut router, _) = crate::test::setup_test_router_with_http_client(
+            &mut tasks,
+            client.clone(),
+            &[
+                "--prerender-domains",
+                "ic0.app",
+                "--prerender-url",
+                "http://renderer.test/render",
+                "--prerender-secret",
+                "s3cret",
+            ],
+        )
+        .await;
+
+        // Denylisted for the client's country: denied before the renderer is called
+        let resp = router.call(request(CANISTER_BLOCKED_CH)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        assert!(resp.headers().get("x-pre-rendered").is_none());
+        assert!(
+            client.0.lock().unwrap().is_empty(),
+            "no outbound request expected"
+        );
+
+        // Not denylisted: the page is prerendered as usual
+        let resp = router.call(request(CANISTER_OK)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("x-pre-rendered").unwrap(), "1");
+        let uris = client.0.lock().unwrap().clone();
+        assert_eq!(uris.len(), 1);
+        assert_eq!(uris[0].host(), Some("renderer.test"));
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_mcp() {
@@ -949,6 +1042,87 @@ mod test {
                     location,
                     "path {path}",
                 );
+            }
+        }
+
+        // MCP requests go through the common layers like any other request:
+        // client address resolution, request id, response headers.
+        {
+            let mut req = request(Method::GET, MCP_HOST, "/");
+            req.headers_mut()
+                .insert(X_REAL_IP, HeaderValue::from_static("77.109.180.4"));
+            let resp = router.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+            assert_eq!(
+                resp.extensions().get::<RemoteAddr>().unwrap().0,
+                IpAddr::from_str("77.109.180.4").unwrap(),
+            );
+            assert!(resp.extensions().get::<RequestId>().is_some());
+            assert!(
+                resp.headers()
+                    .contains_key(http::header::STRICT_TRANSPORT_SECURITY)
+            );
+        }
+
+        // A client blocked by the WAF is blocked on the MCP hostname as well
+        {
+            use ic_bn_lib::http::middleware::waf::{Ruleset, WafCli};
+
+            let waf = WafLayer::new_from_cli(
+                &WafCli {
+                    waf_enable: true,
+                    waf_api: true,
+                    waf_url: None,
+                    waf_file: None,
+                    waf_interval: Duration::from_secs(10),
+                },
+                None,
+            )
+            .unwrap();
+            let ruleset: Ruleset = serde_json::from_value(serde_json::json!({
+                "requests": [{
+                    "action": "block:403",
+                    "match": {"headers": [{"name": "x-evil", "regex": "^1$"}]},
+                }]
+            }))
+            .unwrap();
+            assert!(waf.set_ruleset(ruleset));
+
+            let mut tasks = TaskManager::new();
+            let (mut router, _domains) = crate::test::setup_test_router_with_waf(
+                &mut tasks,
+                Arc::new(TestClient(512)),
+                &[
+                    "--mcp-ii-instance",
+                    "prod",
+                    "--mcp-public-url",
+                    "https://mcp.example.com",
+                    "--mcp-state-dir",
+                    "/tmp/ic-gateway-test-mcp-state-waf",
+                    "--mcp-root-redirect",
+                    "https://internetcomputer.org/mcp",
+                ],
+                Some(waf),
+            )
+            .await;
+
+            for path in [
+                "/",
+                "/mcp/oauth/register",
+                "/.well-known/oauth-protected-resource",
+            ] {
+                let mut req = request(Method::GET, MCP_HOST, path);
+                req.headers_mut()
+                    .insert("x-evil", HeaderValue::from_static("1"));
+                let resp = router.call(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
+
+                // Without the matching header the request reaches MCP
+                let resp = router
+                    .call(request(Method::GET, MCP_HOST, path))
+                    .await
+                    .unwrap();
+                assert_ne!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
             }
         }
 
