@@ -9,8 +9,11 @@ use candid::Principal;
 use derive_new::new;
 use futures::TryFutureExt;
 use http::{
-    StatusCode, Version,
-    header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS},
+    HeaderValue, StatusCode, Version,
+    header::{
+        CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+        DATE, HeaderName, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    },
     uri::PathAndQuery,
 };
 use http_body_util::Full;
@@ -24,6 +27,7 @@ use ic_bn_lib::{
         },
         url_to_uri,
     },
+    hval,
     ic_agent::agent::route_provider::RouteProvider,
 };
 use tokio::time::sleep;
@@ -33,7 +37,31 @@ use super::{
     error_cause::ErrorCause,
     ic::{BNRequestMetadata, BNResponseMetadata},
 };
-use crate::routing::error_cause::ClientError;
+use crate::routing::error_cause::{BackendError, ClientError};
+
+/// Upstream response headers that are passed through to the client, all others are dropped.
+/// The upstream is only semi-trusted and its responses are served on the origins of the dapps,
+/// so it must not be able to e.g. set cookies, redirect or change the content policy there.
+/// `Content-Type` is handled separately.
+const UPSTREAM_HEADERS_ALLOWED: [HeaderName; 4] =
+    [CONTENT_LENGTH, CONTENT_ENCODING, RETRY_AFTER, DATE];
+
+const CONTENT_TYPE_TEXT_PLAIN: HeaderValue = hval!("text/plain; charset=utf-8");
+
+/// Media types that the upstream may use for non-2xx responses, and the canonical
+/// content types that are sent to the client in their place.
+/// Neither of them is rendered as active content by the browsers.
+const UPSTREAM_ERROR_CONTENT_TYPES: [(&str, HeaderValue); 2] = [
+    ("application/cbor", CONTENT_TYPE_CBOR),
+    ("text/plain", CONTENT_TYPE_TEXT_PLAIN),
+];
+
+/// The API responses are never meant to be rendered by a browser
+const CSP_NONE: HeaderValue = hval!("default-src 'none'; frame-ancestors 'none'; sandbox");
+
+/// The API responses are not meant to be cached, and the upstream's own
+/// `Cache-Control` isn't passed through
+const CACHE_CONTROL_NO_STORE: HeaderValue = hval!("no-store");
 
 fn url_join(mut base: Url, mut path: &str) -> Result<Url, url::ParseError> {
     // Add trailing slash to the base URL if it's not there
@@ -62,6 +90,55 @@ pub fn http_error_needs_retrying(e: &HttpError) -> bool {
         HttpError::HyperClientError(v) => v.is_connect(),
         _ => false,
     }
+}
+
+/// Picks the content type for a non-2xx upstream response.
+///
+/// Only the media type of the upstream's value is looked at, and the canonical content type
+/// for it is returned. Nothing else from the upstream's value is ever sent to the client:
+/// e.g. `text/plain; charset=utf-8, text/html` would be read as HTML by some browsers.
+/// Anything that's not allowlisted becomes plain text.
+fn error_content_type(v: Option<&HeaderValue>) -> HeaderValue {
+    let media_type = v
+        .and_then(|x| x.to_str().ok())
+        .and_then(|x| x.split(';').next())
+        .map(|x| x.trim().to_ascii_lowercase());
+
+    UPSTREAM_ERROR_CONTENT_TYPES
+        .iter()
+        .find(|(k, _)| media_type.as_deref() == Some(*k))
+        .map_or(CONTENT_TYPE_TEXT_PLAIN, |(_, v)| v.clone())
+}
+
+/// Makes sure that whatever the upstream sends can't be interpreted by a browser as active content
+/// or affect the origin it's served on:
+/// - Only the allowlisted headers are kept
+/// - Successful responses are always CBOR, others either CBOR or plain text
+/// - Anti-sniffing, anti-framing, restrictive content policy and no-caching headers are always set
+fn sanitize_upstream_response(response: &mut Response) {
+    let upstream = std::mem::take(response.headers_mut());
+    let is_success = response.status().is_success();
+    let headers = response.headers_mut();
+
+    for name in UPSTREAM_HEADERS_ALLOWED {
+        for v in upstream.get_all(&name) {
+            headers.append(name.clone(), v.clone());
+        }
+    }
+
+    // The replica and the API boundary nodes should set the content-type correctly.
+    // This is just for redundancy.
+    let content_type = if is_success {
+        CONTENT_TYPE_CBOR
+    } else {
+        error_content_type(upstream.get(CONTENT_TYPE))
+    };
+
+    headers.insert(CONTENT_TYPE, content_type);
+    headers.insert(X_CONTENT_TYPE_OPTIONS, X_CONTENT_TYPE_OPTIONS_NO_SNIFF);
+    headers.insert(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
+    headers.insert(CONTENT_SECURITY_POLICY, CSP_NONE);
+    headers.insert(CACHE_CONTROL, CACHE_CONTROL_NO_STORE);
 }
 
 /// Check if we need to retry the request based on the response that we got
@@ -163,27 +240,29 @@ pub async fn api_proxy(
     let mut response = match result {
         // If there was some response - use it
         Ok(mut v) => {
-            // Set the correct content-type for all replies if it's not an error
-            // The replica and the API boundary nodes should set these headers. This is just for redundancy.
-            if v.status().is_success() {
-                v.headers_mut().insert(CONTENT_TYPE, CONTENT_TYPE_CBOR);
-                v.headers_mut()
-                    .insert(X_CONTENT_TYPE_OPTIONS, X_CONTENT_TYPE_OPTIONS_NO_SNIFF);
-                v.headers_mut()
-                    .insert(X_FRAME_OPTIONS, X_FRAME_OPTIONS_DENY);
-            }
-
+            // Extract the metadata before the headers are sanitized
             let mut resp_meta = BNResponseMetadata::from(v.headers_mut());
             resp_meta.status = Some(v.status());
 
+            // The IC API never redirects, so don't let the upstream redirect the client
+            let mut v = if v.status().is_redirection() {
+                ErrorCause::Backend(BackendError::BoundaryNode(format!(
+                    "unexpected redirect from upstream ({})",
+                    v.status()
+                )))
+                .into_response()
+            } else {
+                sanitize_upstream_response(&mut v);
+                v
+            };
+
             v.extensions_mut().insert(resp_meta);
             v.extensions_mut().insert(matched_path);
-            Ok(v)
+            v
         }
 
-        Err(e) => Err(ErrorCause::from_backend_error(e)),
-    }
-    .into_response();
+        Err(e) => ErrorCause::from_backend_error(e).into_response(),
+    };
 
     response.extensions_mut().insert(BNRequestMetadata {
         upstream: Some(upstream),
@@ -413,7 +492,9 @@ mod test {
     fn test_status_code_needs_retrying() {
         // Retry on overload & any server-side failure
         assert!(status_code_needs_retrying(StatusCode::TOO_MANY_REQUESTS));
-        assert!(status_code_needs_retrying(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(status_code_needs_retrying(
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
         assert!(status_code_needs_retrying(StatusCode::BAD_GATEWAY));
         assert!(status_code_needs_retrying(StatusCode::SERVICE_UNAVAILABLE));
         assert!(status_code_needs_retrying(StatusCode::GATEWAY_TIMEOUT));
@@ -503,6 +584,7 @@ mod test {
                 ("content-type", "text/html"),
                 ("x-content-type-options", "wrong"),
                 ("x-frame-options", "ALLOWALL"),
+                ("cache-control", "public, max-age=31536000"),
             ],
             ..Default::default()
         });
@@ -516,35 +598,229 @@ mod test {
         .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "application/cbor");
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/cbor"
+        );
         assert_eq!(
             resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
             "nosniff"
         );
         assert_eq!(resp.headers().get(X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(
+            resp.headers()
+                .get_all(CACHE_CONTROL)
+                .iter()
+                .collect::<Vec<_>>(),
+            vec!["no-store"]
+        );
     }
 
-    /// Error replies are passed through as-is - rewriting their content type
-    /// would mislabel the error body.
+    /// Error replies keep a harmless content type (plain text or CBOR) so that
+    /// the error body isn't mislabeled, but still get the protective headers.
+    /// Only the canonical form of the content type is sent, never the upstream's own value.
     #[tokio::test]
-    async fn test_api_proxy_leaves_error_headers_alone() {
-        let client = Arc::new(RecordingClient {
-            status: Some(StatusCode::BAD_REQUEST),
-            headers: vec![("content-type", "text/plain")],
-            ..Default::default()
-        });
+    async fn test_api_proxy_keeps_safe_error_content_type() {
+        for (ct, expected) in [
+            ("text/plain", "text/plain; charset=utf-8"),
+            ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+            ("Application/CBOR", "application/cbor"),
+            ("application/cbor; foo=bar", "application/cbor"),
+            // Some browsers pick the last of the comma-separated types
+            (
+                "text/plain; charset=utf-8, text/html",
+                "text/plain; charset=utf-8",
+            ),
+            ("application/cbor; x=y, text/html", "application/cbor"),
+        ] {
+            let client = Arc::new(RecordingClient {
+                status: Some(StatusCode::BAD_REQUEST),
+                headers: vec![("content-type", ct)],
+                ..Default::default()
+            });
 
-        let resp = proxy_once(
-            client,
-            vec!["http://bn1"],
-            3,
-            "/api/v2/canister/aaaaa-aa/query",
-        )
-        .await;
+            let resp = proxy_once(
+                client,
+                vec!["http://bn1"],
+                3,
+                "/api/v2/canister/aaaaa-aa/query",
+            )
+            .await;
 
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(resp.headers().get(CONTENT_TYPE).unwrap(), "text/plain");
-        assert!(!resp.headers().contains_key(X_FRAME_OPTIONS));
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                resp.headers()
+                    .get_all(CONTENT_TYPE)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "{ct}"
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+            assert_eq!(resp.headers().get(X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(
+                resp.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+                CSP_NONE
+            );
+        }
+    }
+
+    /// Whatever non-2xx status and content type the upstream picks, the client never
+    /// gets something a browser would render, and none of the upstream's other headers.
+    #[tokio::test]
+    async fn test_api_proxy_sanitizes_error_responses() {
+        // 429 & 5xx are retried, so they're the ones the client gets only after
+        // the retries are exhausted. Use 0 retries to get them straight away.
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let client = Arc::new(RecordingClient {
+                status: Some(status),
+                headers: vec![
+                    ("content-type", "text/html"),
+                    ("set-cookie", "session=evil; Path=/"),
+                    ("refresh", "0; url=https://evil.example"),
+                    ("clear-site-data", "\"*\""),
+                    ("content-security-policy", "default-src *"),
+                    ("access-control-allow-origin", "https://evil.example"),
+                    ("x-content-type-options", "wrong"),
+                    ("x-frame-options", "ALLOWALL"),
+                    ("cache-control", "public, max-age=31536000"),
+                    ("retry-after", "5"),
+                ],
+                ..Default::default()
+            });
+
+            let resp = proxy_once(
+                client,
+                vec!["http://bn1"],
+                1,
+                "/api/v2/canister/aaaaa-aa/query",
+            )
+            .await;
+
+            assert_eq!(resp.status(), status);
+            let h = resp.headers();
+
+            assert_eq!(
+                h.get(CONTENT_TYPE).unwrap(),
+                "text/plain; charset=utf-8",
+                "{status}"
+            );
+            assert_eq!(h.get(X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+            assert_eq!(h.get(X_FRAME_OPTIONS).unwrap(), "DENY");
+            assert_eq!(h.get(CONTENT_SECURITY_POLICY).unwrap(), CSP_NONE);
+            assert_eq!(
+                h.get_all(CACHE_CONTROL).iter().collect::<Vec<_>>(),
+                vec!["no-store"],
+                "{status}"
+            );
+
+            for name in [
+                "set-cookie",
+                "refresh",
+                "clear-site-data",
+                "access-control-allow-origin",
+            ] {
+                assert!(!h.contains_key(name), "{status}: {name} leaked");
+            }
+
+            // Allowlisted headers survive
+            assert_eq!(h.get(RETRY_AFTER).unwrap(), "5");
+        }
+    }
+
+    /// Redirects from the upstream are never relayed to the client.
+    #[tokio::test]
+    async fn test_api_proxy_does_not_relay_redirects() {
+        for status in [
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::FOUND,
+            StatusCode::SEE_OTHER,
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            let client = Arc::new(RecordingClient {
+                status: Some(status),
+                headers: vec![
+                    ("location", "https://evil.example"),
+                    ("set-cookie", "session=evil"),
+                    ("x-ic-node-id", "node-1"),
+                ],
+                ..Default::default()
+            });
+
+            let mut resp = proxy_once(
+                client,
+                vec!["http://bn1"],
+                3,
+                "/api/v2/canister/aaaaa-aa/query",
+            )
+            .await;
+
+            assert!(!resp.status().is_redirection(), "{status}");
+            assert!(resp.status().is_server_error(), "{status}");
+            assert!(!resp.headers().contains_key("location"));
+            assert!(!resp.headers().contains_key("set-cookie"));
+
+            // The upstream's answer is still recorded for logging
+            let meta = resp
+                .extensions_mut()
+                .remove::<BNResponseMetadata>()
+                .unwrap();
+            assert_eq!(meta.status, Some(status));
+            assert_eq!(meta.node_id, "node-1");
+            assert!(matches!(
+                resp.extensions_mut().remove::<ErrorCause>(),
+                Some(ErrorCause::Backend(BackendError::BoundaryNode(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_error_content_type() {
+        for (ct, expected) in [
+            ("text/plain", CONTENT_TYPE_TEXT_PLAIN),
+            ("TEXT/PLAIN", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain; charset=utf-8", CONTENT_TYPE_TEXT_PLAIN),
+            (" text/plain ;charset=utf-8", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain; charset=utf-7", CONTENT_TYPE_TEXT_PLAIN),
+            (
+                "text/plain; charset=utf-8, text/html",
+                CONTENT_TYPE_TEXT_PLAIN,
+            ),
+            ("application/cbor", CONTENT_TYPE_CBOR),
+            ("application/cbor; x=\"a;b\", text/html", CONTENT_TYPE_CBOR),
+            // Not allowlisted
+            ("text/html", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain, text/html", CONTENT_TYPE_TEXT_PLAIN),
+            ("text/plain-html", CONTENT_TYPE_TEXT_PLAIN),
+            ("application/xhtml+xml", CONTENT_TYPE_TEXT_PLAIN),
+            ("image/svg+xml", CONTENT_TYPE_TEXT_PLAIN),
+            ("application/javascript", CONTENT_TYPE_TEXT_PLAIN),
+            ("", CONTENT_TYPE_TEXT_PLAIN),
+        ] {
+            assert_eq!(
+                error_content_type(Some(&HeaderValue::from_static(ct))),
+                expected,
+                "{ct}"
+            );
+        }
+
+        // Not valid visible ASCII, or missing
+        assert_eq!(
+            error_content_type(Some(&HeaderValue::from_bytes(b"text/plain\xff").unwrap())),
+            CONTENT_TYPE_TEXT_PLAIN
+        );
+        assert_eq!(error_content_type(None), CONTENT_TYPE_TEXT_PLAIN);
     }
 
     /// The `ic-boundary` service headers are moved into the response extensions
@@ -568,7 +844,10 @@ mod test {
         )
         .await;
 
-        let meta = resp.extensions_mut().remove::<BNResponseMetadata>().unwrap();
+        let meta = resp
+            .extensions_mut()
+            .remove::<BNResponseMetadata>()
+            .unwrap();
         assert_eq!(meta.node_id, "node-7");
         assert_eq!(meta.subnet_id, "subnet-3");
         assert_eq!(meta.status, Some(StatusCode::OK));
@@ -577,10 +856,7 @@ mod test {
         assert!(!resp.headers().contains_key("x-ic-subnet-id"));
 
         // The upstream we actually talked to is recorded, host only
-        let req_meta = resp
-            .extensions_mut()
-            .remove::<BNRequestMetadata>()
-            .unwrap();
+        let req_meta = resp.extensions_mut().remove::<BNRequestMetadata>().unwrap();
         assert_eq!(req_meta.upstream.as_deref(), Some("bn1:8443"));
     }
 
