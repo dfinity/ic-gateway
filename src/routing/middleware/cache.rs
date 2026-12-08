@@ -107,16 +107,17 @@ fn cache_control_directives(v: &str) -> Option<Vec<(&str, Option<&str>)>> {
 /// - `no-store` & `no-cache` ones
 /// - Ones with a `max-age` that the cache would get wrong
 ///
-/// The cache itself checks these directives, but only in the first header, case-sensitively and
-/// up to the first one it recognizes. So e.g. `max-age=60, no-store`, `public, MAX-AGE=0` or
-/// `max-age=0` in a second header would be stored for 60 or the default number of seconds.
+/// The cache itself checks these directives, but only in the first header, case-sensitively,
+/// ignoring quoted strings and up to the first one it recognizes (see [`cache_max_age`]).
+/// So e.g. `max-age=60, no-store`, `public, MAX-AGE=0`, `max-age=0` in a second header or
+/// `ext="a, max-age=60", max-age=0` would be stored for 60 or the default number of seconds.
 fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_control: bool) -> bool {
     if headers.contains_key(SET_COOKIE) || headers.contains_key(VARY) {
         return false;
     }
 
     let mut public = false;
-    let mut max_age_seen = false;
+    let mut max_age = None;
 
     for (i, v) in headers.get_all(CACHE_CONTROL).iter().enumerate() {
         // We can't tell if it's private if we can't parse it
@@ -139,15 +140,15 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
             // The cache only gets `max-age` right if it's the only one, in the first header,
             // lowercase and with a plain number
             if obey_cache_control && name.eq_ignore_ascii_case("max-age") {
-                if max_age_seen
-                    || i > 0
-                    || name != "max-age"
-                    || arg.and_then(|x| x.parse::<u64>().ok()).is_none()
-                {
+                let Some(v) = arg.and_then(|x| x.parse::<u64>().ok()) else {
+                    return false;
+                };
+
+                if max_age.is_some() || i > 0 || name != "max-age" {
                     return false;
                 }
 
-                max_age_seen = true;
+                max_age = Some(v);
             }
 
             // It takes no argument, so e.g. `public=0` isn't a permission
@@ -157,7 +158,32 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
         }
     }
 
+    // The cache must read the same max age, e.g. quoted strings could make it read another one
+    if obey_cache_control && cache_max_age(headers) != max_age {
+        return false;
+    }
+
     !credentials || public
+}
+
+/// Returns the max age that the cache reads from the response, with `no-cache` & `no-store` as 0.
+/// Mirrors how the cache parses `Cache-Control`: only the first header, every comma separates
+/// directives (even inside of quoted strings), case-sensitively, up to the first recognized one.
+fn cache_max_age(headers: &HeaderMap) -> Option<u64> {
+    let hdr = headers.get(CACHE_CONTROL)?.to_str().ok()?;
+
+    hdr.split(',').find_map(|x| {
+        let mut split = x.split('=').map(str::trim);
+        let (k, v) = (split.next().unwrap_or_default(), split.next());
+
+        if k == "no-cache" || k == "no-store" {
+            Some(0)
+        } else if k == "max-age" {
+            v.and_then(|x| x.parse::<u64>().ok())
+        } else {
+            None
+        }
+    })
 }
 
 /// Cache key extractor that adds the resolved canister, verification mode and whether the
@@ -454,6 +480,10 @@ mod test {
                 "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
                 "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
                 "/upper-max-age" => vec![("cache-control", "public, MAX-AGE=0")],
+                "/quoted-max-age" => vec![(
+                    "cache-control",
+                    "public, ext=\"a, max-age=60, b\", max-age=0",
+                )],
                 _ => vec![],
             };
 
@@ -642,11 +672,13 @@ mod test {
         assert_eq!(client.calls("/public-no-store"), 2);
         assert_eq!(client.calls("/max-age-no-store"), 2);
 
-        // So is `max-age` that the cache wouldn't recognize
-        for _ in 0..2 {
-            get(&mut router, &url("/upper-max-age"), &[]).await;
+        // So is `max-age` that the cache would read wrong
+        for path in ["/upper-max-age", "/quoted-max-age"] {
+            for _ in 0..2 {
+                get(&mut router, &url(path), &[]).await;
+            }
+            assert_eq!(client.calls(path), 2, "{path}");
         }
-        assert_eq!(client.calls("/upper-max-age"), 2);
 
         // Responses that set cookies, are private or vary on request headers are never stored
         for path in ["/set-cookie", "/private", "/vary"] {
@@ -710,6 +742,7 @@ mod test {
                 headers(&[(CACHE_CONTROL, "max-age=60, PUBLIC")]),
                 headers(&[(CACHE_CONTROL, "public, max-age = 60")]),
                 headers(&[(CACHE_CONTROL, "max-age=60"), (CACHE_CONTROL, "public")]),
+                headers(&[(CACHE_CONTROL, "max-age=60, public, ext=\"a, b\"")]),
                 headers(&[(CACHE_CONTROL, "ext=\"a, private\", public")]),
                 headers(&[(CACHE_CONTROL, "ext=\"a\\\", private\", public")]),
             ] {
@@ -752,6 +785,9 @@ mod test {
             headers(&[(CACHE_CONTROL, "public, max-age=\"60\"")]),
             headers(&[(CACHE_CONTROL, "public, max-age=abc")]),
             headers(&[(CACHE_CONTROL, "public, max-age")]),
+            // The cache would read the quoted `max-age`
+            headers(&[(CACHE_CONTROL, "public, ext=\"a, max-age=60, b\", max-age=0")]),
+            headers(&[(CACHE_CONTROL, "public, ext=\"a, max-age=60, b\"")]),
         ] {
             for credentials in [false, true] {
                 assert!(!is_shared_cacheable(&h, credentials, true), "{h:?}");
@@ -819,6 +855,32 @@ mod test {
         );
         assert!(matches!(status().await, CacheStatus::Miss(_)));
         assert!(matches!(status().await, CacheStatus::Hit(_)));
+    }
+
+    #[test]
+    fn test_cache_max_age() {
+        let max_age = |v: &'static str| cache_max_age(&headers(&[(CACHE_CONTROL, v)]));
+
+        assert_eq!(cache_max_age(&headers(&[])), None);
+        assert_eq!(max_age("public"), None);
+        assert_eq!(max_age("public, max-age = 60"), Some(60));
+        assert_eq!(max_age("max-age=0"), Some(0));
+        assert_eq!(max_age("no-cache, max-age=60"), Some(0));
+        assert_eq!(max_age("max-age=60, no-store"), Some(60));
+        // Like the cache: case-sensitive, ignores quoting, skips what it can't parse
+        assert_eq!(max_age("MAX-AGE=60"), None);
+        assert_eq!(max_age("ext=\"a, max-age=60, b\", max-age=0"), Some(60));
+        // ...but the quote is a part of the value then
+        assert_eq!(max_age("ext=\"a, max-age=60\", max-age=0"), Some(0));
+        assert_eq!(max_age("max-age=abc, max-age=60"), Some(60));
+        // Only the first header
+        assert_eq!(
+            cache_max_age(&headers(&[
+                (CACHE_CONTROL, "public"),
+                (CACHE_CONTROL, "max-age=60")
+            ])),
+            None
+        );
     }
 
     #[test]
