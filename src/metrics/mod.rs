@@ -52,6 +52,15 @@ pub const HTTP_DURATION_BUCKETS: &[f64] = &[0.05, 0.2, 1.0, 2.0];
 pub const HTTP_REQUEST_SIZE_BUCKETS: &[f64] = &[128.0, KB, 2.0 * KB, 4.0 * KB, 8.0 * KB];
 pub const HTTP_RESPONSE_SIZE_BUCKETS: &[f64] = &[1.0 * KB, 8.0 * KB, 64.0 * KB, 256.0 * KB];
 
+/// Max length in bytes of each client-controlled string (path, headers etc) in the request log.
+/// The client could otherwise make the log entry arbitrarily large.
+const LOG_FIELD_MAX_LEN: usize = 2048;
+
+/// Truncates the string to at most `max` bytes on a char boundary
+fn truncate_str(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+
 /// Returns a bounded label value for the response status.
 ///
 /// The status can be chosen by an untrusted upstream (e.g. a canister can return any code
@@ -352,6 +361,8 @@ pub async fn middleware(
 
         // Log the request
         if state.log_requests {
+            let trunc = |x| truncate_str(x, LOG_FIELD_MAX_LEN);
+
             info!(
                 request_id = %request_id,
                 conn_id,
@@ -363,14 +374,14 @@ pub async fn middleware(
                 tls_cipher,
                 tls_handshake = tls_handshake.as_millis(),
                 domain,
-                host,
-                path,
+                host = trunc(host),
+                path = trunc(path),
                 canister_id,
                 country_code = %country_code.show_or(""),
-                header_origin,
-                header_referer,
-                header_user_agent,
-                header_content_type,
+                header_origin = trunc(&header_origin),
+                header_referer = trunc(&header_referer),
+                header_user_agent = trunc(&header_user_agent),
+                header_content_type = trunc(&header_content_type),
                 ic_http_streaming,
                 ic_http_upgrade,
                 ic_node_id = resp_meta.node_id,
@@ -384,7 +395,7 @@ pub async fn middleware(
                 ic_cache_status = resp_meta.cache_status,
                 ic_cache_bypass_reason = resp_meta.cache_bypass_reason,
                 error = error_cause,
-                error_details = error_cause_details,
+                error_details = error_cause_details.as_deref().map(trunc),
                 remote_addr = %remote_addr.show_or("unknown"),
                 req_size = request_size,
                 request_type,
@@ -466,6 +477,23 @@ mod test {
     use http::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn test_truncate_str() {
+        assert_eq!(truncate_str("", 5), "");
+        assert_eq!(truncate_str("abc", 5), "abc");
+        assert_eq!(truncate_str("abcdef", 5), "abcde");
+
+        // Never cuts a multi-byte char in half: "ä" is 2 bytes
+        assert_eq!(truncate_str("ääää", 5), "ää");
+        assert_eq!(truncate_str("ääää", 4), "ää");
+
+        let long = "x".repeat(LOG_FIELD_MAX_LEN * 100);
+        assert_eq!(
+            truncate_str(&long, LOG_FIELD_MAX_LEN).len(),
+            LOG_FIELD_MAX_LEN
+        );
+    }
 
     #[test]
     fn test_status_label_bounded() {

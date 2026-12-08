@@ -21,6 +21,7 @@ To install and set up `ic-gateway`, follow these steps:
 
 - Grab the latest package from the [releases](https://github.com/dfinity/ic-gateway/releases) page and install it
 - Edit `/etc/default/ic-gateway` file to configure the service using environment variables. See `Usage` section below.
+  The file may contain secrets (e.g. API tokens, ACME credentials) and is installed readable by `root` only - keep it that way.
 - Start the service with `systemctl start ic-gateway`
 
 ### Advanced
