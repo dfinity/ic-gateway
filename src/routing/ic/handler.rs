@@ -78,12 +78,18 @@ pub async fn handler(
         }
     };
 
-    // Inject Host header into inner HTTP request.
-    // HTTP2 lacks it, but canisters might expect it to be present.
-    if parts.headers.get(HOST).is_none() {
-        let host = ctx.authority.to_string();
-        if let Ok(v) = HeaderValue::from_maybe_shared(Bytes::from(host)) {
+    // Always send the authority as the Host header to the canister:
+    // - HTTP/2 requests might lack it, but canisters might expect it to be present
+    // - The authority could come from somewhere else than Host (`:authority`, absolute-form URI
+    //   or `X-Forwarded-Host`). The canister must see the same host that was used to pick it,
+    //   apply the policies and key the cache. Otherwise it could produce a response for some other
+    //   host, which would then be cached and served for this one.
+    match HeaderValue::from_maybe_shared(Bytes::from(ctx.authority.to_string())) {
+        Ok(v) => {
             parts.headers.insert(HOST, v);
+        }
+        Err(_) => {
+            parts.headers.remove(HOST);
         }
     }
 

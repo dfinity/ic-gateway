@@ -411,7 +411,12 @@ pub async fn setup_router(
 
                 let cache = Arc::new(builder.build().context("unable to build cache")?);
                 tasks.add_interval("cache", cache.clone(), Duration::from_secs(5));
-                Ok(from_fn_with_state(cache, cache::middleware))
+
+                // Keeps the responses that must not be shared out of the cache
+                Ok(ServiceBuilder::new()
+                    .layer(from_fn_with_state(cache, cache::middleware))
+                    .layer(from_fn(cache::shared_cacheable_middleware))
+                    .into_inner())
             })
             .transpose()
             .context("unable to init cache")?,
