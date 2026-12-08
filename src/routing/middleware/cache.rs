@@ -36,15 +36,52 @@ fn has_credentials(headers: &HeaderMap) -> bool {
     CREDENTIAL_HEADERS.iter().any(|x| headers.contains_key(x))
 }
 
+/// Returns the names of the directives in the `Cache-Control` header value.
+/// Commas inside of quoted strings (e.g. `private="set-cookie, foo"`) don't separate directives.
+/// Returns `None` if a quoted string isn't terminated.
+fn cache_control_directives(v: &str) -> Option<Vec<&str>> {
+    fn name(directive: &str) -> &str {
+        directive.split('=').next().unwrap_or_default().trim()
+    }
+
+    let mut names = vec![];
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+
+    for (i, c) in v.bytes().enumerate() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = false;
+            }
+        } else if c == b'"' {
+            quoted = true;
+        } else if c == b',' {
+            names.push(name(&v[start..i]));
+            start = i + 1;
+        }
+    }
+
+    if quoted {
+        return None;
+    }
+
+    names.push(name(&v[start..]));
+    Some(names)
+}
+
 /// Checks if the response can be stored in the shared cache, i.e. served to other clients.
 ///
 /// These rules apply even if `Cache-Control` is otherwise disregarded:
 /// - Responses that set cookies are never stored
 /// - `Cache-Control: private` responses are meant for a single client
+/// - `Cache-Control: s-maxage` responses aren't stored since the cache can't honor the shared TTL
 /// - `Vary` responses depend on request headers that are not a part of the cache key
 /// - Responses to requests with credentials are stored only if they're explicitly marked as
-///   shareable (`public` or `s-maxage`). They're served only to the requests with credentials too,
-///   see [`KeyExtractorCanister`].
+///   shareable with `Cache-Control: public`. They're served only to the requests with credentials
+///   too, see [`KeyExtractorCanister`].
 fn is_shared_cacheable(headers: &HeaderMap, credentials: bool) -> bool {
     if headers.contains_key(SET_COOKIE) || headers.contains_key(VARY) {
         return false;
@@ -53,18 +90,16 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool) -> bool {
     let mut public = false;
     for v in headers.get_all(CACHE_CONTROL) {
         // We can't tell if it's private if we can't parse it
-        let Ok(v) = v.to_str() else {
+        let Some(directives) = v.to_str().ok().and_then(cache_control_directives) else {
             return false;
         };
 
-        for directive in v.split(',') {
-            let name = directive.split('=').next().unwrap_or_default().trim();
-
-            if name.eq_ignore_ascii_case("private") {
+        for name in directives {
+            if name.eq_ignore_ascii_case("private") || name.eq_ignore_ascii_case("s-maxage") {
                 return false;
             }
 
-            if name.eq_ignore_ascii_case("public") || name.eq_ignore_ascii_case("s-maxage") {
+            if name.eq_ignore_ascii_case("public") {
                 public = true;
             }
         }
@@ -424,6 +459,13 @@ mod test {
                 headers(&[(CACHE_CONTROL, "public"), (CACHE_CONTROL, "private")]),
                 headers(&[(CACHE_CONTROL, "public"), (SET_COOKIE, "session=foo")]),
                 headers(&[(CACHE_CONTROL, "public"), (VARY, "origin")]),
+                // The cache can't honor the shared TTL
+                headers(&[(CACHE_CONTROL, "s-maxage=60")]),
+                headers(&[(CACHE_CONTROL, "public, s-maxage=0")]),
+                headers(&[(CACHE_CONTROL, "public, max-age=60, S-MAXAGE=10")]),
+                // Unterminated quoted string
+                headers(&[(CACHE_CONTROL, "public, ext=\"foo")]),
+                headers(&[(CACHE_CONTROL, "public, ext=\"foo\\\"")]),
             ] {
                 assert!(!is_shared_cacheable(&h, credentials), "{h:?}");
             }
@@ -438,7 +480,8 @@ mod test {
             for h in [
                 headers(&[(CACHE_CONTROL, "public")]),
                 headers(&[(CACHE_CONTROL, "max-age=60, PUBLIC")]),
-                headers(&[(CACHE_CONTROL, "s-maxage=60")]),
+                headers(&[(CACHE_CONTROL, "ext=\"a, private\", public")]),
+                headers(&[(CACHE_CONTROL, "ext=\"a\\\", private\", public")]),
             ] {
                 assert!(is_shared_cacheable(&h, credentials), "{h:?}");
             }
@@ -449,10 +492,32 @@ mod test {
             headers(&[]),
             headers(&[(CACHE_CONTROL, "max-age=60")]),
             headers(&[(CACHE_CONTROL, "no-transform")]),
+            // Directives in quoted strings don't count
+            headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a, public, b\"")]),
+            headers(&[(CACHE_CONTROL, "max-age=60, ext=\"a\\\", public, b\"")]),
         ] {
             assert!(is_shared_cacheable(&h, false), "{h:?}");
             assert!(!is_shared_cacheable(&h, true), "{h:?}");
         }
+    }
+
+    #[test]
+    fn test_cache_control_directives() {
+        assert_eq!(cache_control_directives(""), Some(vec![""]));
+        assert_eq!(
+            cache_control_directives("public, max-age=60,no-store"),
+            Some(vec!["public", "max-age", "no-store"])
+        );
+        assert_eq!(
+            cache_control_directives("private=\"set-cookie, foo\", max-age=60"),
+            Some(vec!["private", "max-age"])
+        );
+        assert_eq!(
+            cache_control_directives("ext=\"a\\\", public\", b"),
+            Some(vec!["ext", "b"])
+        );
+        assert_eq!(cache_control_directives("ext=\"a, public"), None);
+        assert_eq!(cache_control_directives("ext=\"a\\\""), None);
     }
 
     #[tokio::test]

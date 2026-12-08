@@ -584,8 +584,9 @@ pub struct CacheConfig {
     /// plus whether the request carries credentials (`Authorization`, `Cookie`, `x-oc-jwt`, `x-oc-api-key`).
     ///
     /// Regardless of `--cache-disregard-cache-control` the responses with `Set-Cookie`, `Vary` or
-    /// `Cache-Control: private` are never cached, and neither are the responses to requests with
-    /// credentials unless they're marked with `Cache-Control: public` or `s-maxage`.
+    /// `Cache-Control: private` or `s-maxage` (the shared TTL isn't supported) are never cached,
+    /// and neither are the responses to requests with credentials unless they're marked with
+    /// `Cache-Control: public`.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 
