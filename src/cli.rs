@@ -635,7 +635,9 @@ pub struct Cors {
     #[clap(env, long)]
     pub cors_canister_passthrough: bool,
 
-    /// Maximum number of canisters to cache that replied incorrectly to the OPTIONS request
+    /// Maximum number of preflight requests to cache that the canisters replied to incorrectly.
+    /// Each entry is a canister, a path and the preflight's `Origin` & `Access-Control-Request-*` headers,
+    /// and only well-formed preflights without a body are cached.
     #[clap(env, long, default_value = "10m", value_parser = parse_size_decimal)]
     pub cors_invalid_canisters_max: u64,
 

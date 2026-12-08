@@ -15,8 +15,9 @@ use http::{
     header::{
         ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
         ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
-        ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE,
-        DNT, HeaderName, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, RANGE, USER_AGENT, VARY,
+        ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+        CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DNT, HeaderName,
+        HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, ORIGIN, RANGE, USER_AGENT, VARY,
     },
 };
 use http_body::Body as _;
@@ -85,8 +86,8 @@ pub struct CorsStateHttp {
     max_age: HeaderValue,
     vary: HeaderValue,
 
-    /// Canister paths that are known to not answer the preflight requests correctly.
-    /// The path is stored as a hash to keep the memory usage bounded.
+    /// Preflight requests that the canisters are known to not answer correctly.
+    /// See [`CorsStateHttp::invalid_key`] for what the key consists of.
     invalid_canisters: Cache<(CanisterId, u64), ()>,
     hasher: RandomState,
 }
@@ -138,20 +139,42 @@ impl CorsStateHttp {
         })
     }
 
-    fn invalid_key(&self, canister_id: CanisterId, path: &str) -> (CanisterId, u64) {
-        (canister_id, self.hasher.hash_one(path))
-    }
+    /// Computes the key under which the canister's verdict for the given request is cached.
+    ///
+    /// Returns `None` if the request is not a well-formed CORS preflight (`OPTIONS` with `Origin`
+    /// and `Access-Control-Request-Method`) without a body. How the canister answers anything
+    /// else says nothing about how it answers real preflights.
+    ///
+    /// The verdict is scoped to the path and to the preflight headers (`Origin`,
+    /// `Access-Control-Request-Method` & `-Headers`), so that it is reused only for identical
+    /// preflights. Otherwise a client could get a preflight rejected by the canister
+    /// (e.g. with an origin or method that it doesn't allow) and make the gateway answer
+    /// everyone's preflights on that path with its default response.
+    /// The key is hashed to keep the memory usage bounded.
+    fn invalid_key(&self, canister_id: CanisterId, request: &Request) -> Option<(CanisterId, u64)> {
+        if request.method() != Method::OPTIONS {
+            return None;
+        }
 
-    /// Checks if the given canister path is known to not support preflight requests
-    fn is_invalid(&self, canister_id: CanisterId, path: &str) -> bool {
-        self.invalid_canisters
-            .contains_key(&self.invalid_key(canister_id, path))
-    }
+        let body = request.body();
+        if !body.is_end_stream() && body.size_hint().exact() != Some(0) {
+            return None;
+        }
 
-    /// Marks the given canister path as not supporting preflight requests
-    fn mark_invalid(&self, canister_id: CanisterId, path: &str) {
-        self.invalid_canisters
-            .insert(self.invalid_key(canister_id, path), ());
+        let headers = request.headers();
+        let origin = headers.get(ORIGIN)?.as_bytes();
+        let method = headers.get(ACCESS_CONTROL_REQUEST_METHOD)?.as_bytes();
+        let req_headers = headers
+            .get_all(ACCESS_CONTROL_REQUEST_HEADERS)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect::<Vec<_>>();
+
+        Some((
+            canister_id,
+            self.hasher
+                .hash_one((request.uri().path(), origin, method, req_headers)),
+        ))
     }
 
     /// Applies missing CORS headers to the response
@@ -269,11 +292,13 @@ pub async fn middleware(
         return response;
     };
 
-    // The verdict is scoped to the path: a canister might answer the preflights on some paths only
-    let path = request.uri().path().to_string();
+    // Only well-formed preflights get a cached verdict
+    let invalid_key = state.invalid_key(canister_id, &request);
 
-    // If the response is known to be invalid - respond with ours
-    if method == Method::OPTIONS && state.is_invalid(canister_id, &path) {
+    // If the canister is known to answer this preflight incorrectly - respond with ours
+    if let Some(k) = &invalid_key
+        && state.invalid_canisters.contains_key(k)
+    {
         return state.default_preflight_response();
     }
 
@@ -285,8 +310,10 @@ pub async fn middleware(
     if method == Method::OPTIONS && !is_valid_preflight_response(&response) {
         // Remember the verdict only if it was the canister that answered, otherwise
         // anyone could disable the passthrough for a canister with a single failing request.
-        if is_definitive_canister_response(&response) {
-            state.mark_invalid(canister_id, &path);
+        if let Some(k) = invalid_key
+            && is_definitive_canister_response(&response)
+        {
+            state.invalid_canisters.insert(k, ());
         }
 
         return state.default_preflight_response();
@@ -313,10 +340,13 @@ pub fn layer(max_age: Duration, allow_origin: Vec<HeaderValue>) -> CorsLayer {
 
 #[cfg(test)]
 mod test {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use axum::{Router, body::Body, middleware::from_fn_with_state};
     use bytes::Bytes;
     use http::StatusCode;
+    use http_body_util::BodyExt;
     use ic_bn_lib::{hval, principal};
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
     use tower::ServiceExt;
@@ -338,12 +368,35 @@ mod test {
         resp
     }
 
-    fn options_request(canister_id: CanisterId, path: &str) -> Request {
-        let mut req = Request::new(Body::empty());
+    const ORIGIN_GOOD: &str = "https://good.example";
+    const ORIGIN_EVIL: &str = "https://evil.example";
+
+    /// Preflight request like the one a browser sends
+    fn preflight_request(
+        canister_id: CanisterId,
+        path: &str,
+        origin: &'static str,
+        body: &'static str,
+    ) -> Request {
+        let mut req = Request::new(Body::from(body));
         *req.method_mut() = Method::OPTIONS;
         *req.uri_mut() = path.parse().unwrap();
+        req.headers_mut()
+            .insert(ORIGIN, HeaderValue::from_static(origin));
+        req.headers_mut()
+            .insert(ACCESS_CONTROL_REQUEST_METHOD, hval!("POST"));
         req.extensions_mut().insert(canister_id);
         req
+    }
+
+    fn options_request(canister_id: CanisterId, path: &str) -> Request {
+        preflight_request(canister_id, path, ORIGIN_GOOD, "")
+    }
+
+    /// Checks if the browser-like preflight to the given path is marked as invalid
+    fn is_marked(s: &CorsStateHttp, canister_id: CanisterId, path: &str) -> bool {
+        s.invalid_key(canister_id, &options_request(canister_id, path))
+            .is_some_and(|k| s.invalid_canisters.contains_key(&k))
     }
 
     fn state() -> Arc<CorsStateHttp> {
@@ -413,7 +466,7 @@ mod test {
             );
 
             // But the canister isn't marked as invalid
-            assert!(!s.is_invalid(canister_id, "/api"), "case {i}");
+            assert!(!is_marked(&s, canister_id, "/api"), "case {i}");
             s.invalid_canisters.run_pending_tasks();
             assert_eq!(s.invalid_canisters.entry_count(), 0, "case {i}");
         }
@@ -449,8 +502,8 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(s.is_invalid(canister_id, "/other"));
-        assert!(!s.is_invalid(canister_id, "/api"));
+        assert!(is_marked(&s, canister_id, "/other"));
+        assert!(!is_marked(&s, canister_id, "/api"));
 
         // ...while the supported path still reaches the canister and returns its headers
         let resp = router
@@ -467,6 +520,153 @@ mod test {
                 .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
                 .unwrap(),
             "true"
+        );
+    }
+
+    /// Only well-formed preflights without a body produce a verdict, and it's reused only for
+    /// identical preflights. Otherwise a client could get some request to a path rejected by the
+    /// canister (a bare `OPTIONS`, one with a body or a preflight from an origin that the canister
+    /// doesn't allow) and make the gateway answer the real preflights to that path instead.
+    #[tokio::test]
+    async fn test_cors_invalid_cache_only_from_identical_preflights() {
+        let canister_id = CanisterId(principal!("aaaaa-aa"));
+        let s = state();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // Canister answers only proper preflights from the good origin
+        let calls_canister = calls.clone();
+        let router = Router::new()
+            .fallback(move |req: Request| {
+                let calls = calls_canister.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+
+                    let ok = req.headers().get(ORIGIN).is_some_and(|x| x == ORIGIN_GOOD)
+                        && req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD)
+                        && req
+                            .into_body()
+                            .collect()
+                            .await
+                            .unwrap()
+                            .to_bytes()
+                            .is_empty();
+
+                    if !ok {
+                        return canister_response(StatusCode::FORBIDDEN);
+                    }
+
+                    let mut resp = canister_response(StatusCode::NO_CONTENT);
+                    resp.headers_mut().insert(
+                        ACCESS_CONTROL_ALLOW_ORIGIN,
+                        HeaderValue::from_static(ORIGIN_GOOD),
+                    );
+                    resp.headers_mut()
+                        .insert(ACCESS_CONTROL_ALLOW_HEADERS, hval!("authorization"));
+                    resp
+                }
+            })
+            .layer(from_fn_with_state(s.clone(), middleware));
+
+        let mut bare = options_request(canister_id, "/api");
+        bare.headers_mut().clear();
+
+        for (name, req) in [
+            ("bare OPTIONS", bare),
+            (
+                "preflight with a body",
+                preflight_request(canister_id, "/api", ORIGIN_GOOD, "x"),
+            ),
+            (
+                "preflight from a disallowed origin",
+                preflight_request(canister_id, "/api", ORIGIN_EVIL, ""),
+            ),
+        ] {
+            // Rejected by the canister, so the client gets the default preflight response
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                "*",
+                "{name}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Only the well-formed preflight got a verdict
+        s.invalid_canisters.run_pending_tasks();
+        assert_eq!(s.invalid_canisters.entry_count(), 1);
+
+        // The real preflights still reach the canister and get its answer
+        for _ in 0..2 {
+            let resp = router
+                .clone()
+                .oneshot(options_request(canister_id, "/api"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                ORIGIN_GOOD
+            );
+            assert_eq!(
+                resp.headers().get(ACCESS_CONTROL_ALLOW_HEADERS).unwrap(),
+                "authorization"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+        // The rejected preflight is now answered without asking the canister again
+        let resp = router
+            .oneshot(preflight_request(canister_id, "/api", ORIGIN_EVIL, ""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn test_invalid_key() {
+        let s = state();
+        let canister_id = CanisterId(principal!("aaaaa-aa"));
+        let key = |req: Request| s.invalid_key(canister_id, &req);
+
+        let base = key(options_request(canister_id, "/api")).unwrap();
+        // Identical preflights share the verdict
+        assert_eq!(key(options_request(canister_id, "/api")), Some(base));
+
+        // Anything that differs gets its own verdict
+        let mut other = vec![
+            key(options_request(canister_id, "/other")).unwrap(),
+            key(preflight_request(canister_id, "/api", ORIGIN_EVIL, "")).unwrap(),
+        ];
+
+        let mut req = options_request(canister_id, "/api");
+        req.headers_mut()
+            .insert(ACCESS_CONTROL_REQUEST_METHOD, hval!("PUT"));
+        other.push(key(req).unwrap());
+
+        let mut req = options_request(canister_id, "/api");
+        req.headers_mut()
+            .insert(ACCESS_CONTROL_REQUEST_HEADERS, hval!("authorization"));
+        other.push(key(req).unwrap());
+
+        assert!(other.iter().all(|x| *x != base));
+        assert!(other.iter().all_unique());
+
+        // Not a bodyless preflight
+        for header in [ORIGIN, ACCESS_CONTROL_REQUEST_METHOD] {
+            let mut req = options_request(canister_id, "/api");
+            req.headers_mut().remove(header);
+            assert_eq!(key(req), None);
+        }
+
+        let mut req = options_request(canister_id, "/api");
+        *req.method_mut() = Method::GET;
+        assert_eq!(key(req), None);
+
+        assert_eq!(
+            key(preflight_request(canister_id, "/api", ORIGIN_GOOD, "x")),
+            None
         );
     }
 
@@ -768,7 +968,7 @@ mod test {
         assert_eq!(resp.status(), StatusCode::OK);
 
         // Make sure the canister is marked as invalid
-        assert!(s.is_invalid(canister_id, "/"));
+        assert!(is_marked(&s, canister_id, "/"));
 
         assert_eq!(
             resp.headers()
