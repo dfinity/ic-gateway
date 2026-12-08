@@ -25,7 +25,7 @@ use ic_bn_lib::{
     health::HealthManager,
     http::{
         Client, ClientHttp,
-        cache::{CacheBuilder, KeyExtractorUriRange},
+        cache::CacheBuilder,
         middleware::{request_meta, waf::WafLayer},
         shed::{
             ShardedOptions, ShedResponse, TypeExtractor,
@@ -398,7 +398,7 @@ pub async fn setup_router(
         cli.cache
             .cache_size
             .map(|v| -> Result<_, Error> {
-                let builder = CacheBuilder::new(KeyExtractorUriRange)
+                let builder = CacheBuilder::new(cache::KeyExtractorCanister)
                     .cache_size(v)
                     .max_item_size(cli.cache.cache_max_item_size)
                     .obey_cache_control(!cli.cache.cache_disregard_cache_control)
