@@ -47,12 +47,8 @@ const UNCACHEABLE_KEYS_TTL: Duration = Duration::from_secs(60);
 
 /// Request headers that carry the client's credentials,
 /// so the canister's response to such a request might be specific to that client.
+/// More can be configured with `--cache-credential-headers`.
 const CREDENTIAL_HEADERS: [HeaderName; 4] = [AUTHORIZATION, COOKIE, X_OC_JWT, X_OC_API_KEY];
-
-/// Checks if the request carries the client's credentials
-fn has_credentials(headers: &HeaderMap) -> bool {
-    CREDENTIAL_HEADERS.iter().any(|x| headers.contains_key(x))
-}
 
 /// Returns the directives in the `Cache-Control` header value as names with optional arguments.
 /// Commas inside of quoted strings (e.g. `private="set-cookie, foo"`) don't separate directives.
@@ -211,7 +207,39 @@ fn cache_max_age(headers: &HeaderMap) -> Option<u64> {
 /// The requests with credentials get their own entries, so that they're never answered with
 /// a response produced for an anonymous request and vice versa.
 #[derive(Clone, Debug)]
-pub struct KeyExtractorCanister;
+pub struct KeyExtractorCanister {
+    /// Request headers that carry the client's credentials
+    credential_headers: Arc<[HeaderName]>,
+}
+
+impl KeyExtractorCanister {
+    /// Treats the given request headers as credentials, besides [`CREDENTIAL_HEADERS`]
+    pub fn new(credential_headers: &[HeaderName]) -> Self {
+        let mut headers = CREDENTIAL_HEADERS.to_vec();
+        for x in credential_headers {
+            if !headers.contains(x) {
+                headers.push(x.clone());
+            }
+        }
+
+        Self {
+            credential_headers: headers.into(),
+        }
+    }
+
+    /// Checks if the request carries the client's credentials
+    fn has_credentials(&self, headers: &HeaderMap) -> bool {
+        self.credential_headers
+            .iter()
+            .any(|x| headers.contains_key(x))
+    }
+}
+
+impl Default for KeyExtractorCanister {
+    fn default() -> Self {
+        Self::new(&[])
+    }
+}
 
 impl KeyExtractor for KeyExtractorCanister {
     type Key = (
@@ -227,7 +255,7 @@ impl KeyExtractor for KeyExtractorCanister {
             KeyExtractorUriRange.extract(req)?,
             req.extensions().get::<CanisterId>().copied(),
             req.extensions().get::<Arc<RequestCtx>>().map(|x| x.verify),
-            has_credentials(req.headers()),
+            self.has_credentials(req.headers()),
             // The URI key has no port, but the canister gets it in Host
             authority_port(req.uri(), req.headers()),
         ))
@@ -250,17 +278,34 @@ impl CustomBypassReason for BypassReason {}
 /// of them reaches the canister and populates the cache. If the response can't be stored, they'd
 /// all just wait for each other, so the requests for these keys bypass the cache instead.
 /// A key is forgotten as soon as a response for it can be stored.
+///
+/// The keys are extracted with the same extractor as the cache's, see [`Self::extractor`].
 #[derive(Clone, Debug)]
-pub struct UncacheableKeys(MokaCache<<KeyExtractorCanister as KeyExtractor>::Key, ()>);
+pub struct UncacheableKeys {
+    keys: MokaCache<<KeyExtractorCanister as KeyExtractor>::Key, ()>,
+    extractor: KeyExtractorCanister,
+}
 
-impl Default for UncacheableKeys {
-    fn default() -> Self {
-        Self(
-            MokaCache::builder()
+impl UncacheableKeys {
+    pub fn new(extractor: KeyExtractorCanister) -> Self {
+        Self {
+            keys: MokaCache::builder()
                 .max_capacity(UNCACHEABLE_KEYS_MAX)
                 .time_to_live(UNCACHEABLE_KEYS_TTL)
                 .build(),
-        )
+            extractor,
+        }
+    }
+
+    /// The key extractor that the cache must use too
+    pub fn extractor(&self) -> KeyExtractorCanister {
+        self.extractor.clone()
+    }
+}
+
+impl Default for UncacheableKeys {
+    fn default() -> Self {
+        Self::new(KeyExtractorCanister::default())
     }
 }
 
@@ -273,12 +318,12 @@ impl Bypasser for UncacheableKeys {
             return Ok(None);
         }
 
-        let Ok(key) = KeyExtractorCanister.extract(req) else {
+        let Ok(key) = self.extractor.extract(req) else {
             return Ok(None);
         };
 
         Ok(self
-            .0
+            .keys
             .contains_key(&key)
             .then_some(BypassReason::Uncacheable))
     }
@@ -360,8 +405,9 @@ pub async fn shared_cacheable_middleware(
         return next.run(request).await;
     }
 
-    let credentials = has_credentials(request.headers());
-    let key = KeyExtractorCanister.extract(&request).ok();
+    let extractor = &state.uncacheable.extractor;
+    let credentials = extractor.has_credentials(request.headers());
+    let key = extractor.extract(&request).ok();
     let response = next.run(request).await;
 
     // Only successful responses are cached
@@ -374,14 +420,14 @@ pub async fn shared_cacheable_middleware(
     {
         // Let the requests for this key use the cache again
         if let Some(k) = &key {
-            state.uncacheable.0.invalidate(k);
+            state.uncacheable.keys.invalidate(k);
         }
 
         return response;
     }
 
     if let Some(k) = key {
-        state.uncacheable.0.insert(k, ());
+        state.uncacheable.keys.insert(k, ());
     }
 
     let (mut parts, body) = response.into_parts();
@@ -552,8 +598,12 @@ mod test {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let client = Arc::new(CanisterClient::default());
-        let (router, domains) =
-            setup_test_router_with_http_client(&mut TaskManager::new(), client.clone(), &[]).await;
+        let (router, domains) = setup_test_router_with_http_client(
+            &mut TaskManager::new(),
+            client.clone(),
+            &["--cache-credential-headers", "X-Api-Key,x-auth-token"],
+        )
+        .await;
 
         (router, domains[0].clone(), client)
     }
@@ -660,13 +710,18 @@ mod test {
         }
         assert_eq!(client.calls("/anon"), 1);
 
-        // ...but not with the requests with credentials, whose responses aren't stored
-        for name in CREDENTIAL_HEADERS {
+        // ...but not with the requests with credentials, whose responses aren't stored.
+        // These include the ones configured with `--cache-credential-headers`.
+        let names = CREDENTIAL_HEADERS
+            .into_iter()
+            .chain(["x-api-key", "x-auth-token"].map(HeaderName::from_static))
+            .collect::<Vec<_>>();
+        for name in &names {
             for _ in 0..2 {
                 get(&mut router, &url("/anon"), &[(name.clone(), "foo")]).await;
             }
         }
-        assert_eq!(client.calls("/anon"), 1 + 2 * CREDENTIAL_HEADERS.len());
+        assert_eq!(client.calls("/anon"), 1 + 2 * names.len());
 
         // Responses explicitly marked as public are stored for the requests with credentials,
         // but still separately from the anonymous ones
@@ -718,11 +773,32 @@ mod test {
 
     #[test]
     fn test_has_credentials() {
-        assert!(!has_credentials(&headers(&[])));
-        assert!(!has_credentials(&headers(&[(CACHE_CONTROL, "no-cache")])));
+        let x_api_key = HeaderName::from_static("x-api-key");
 
-        for name in CREDENTIAL_HEADERS {
-            assert!(has_credentials(&headers(&[(name.clone(), "x")])), "{name}");
+        let default = KeyExtractorCanister::default();
+        assert!(!default.has_credentials(&headers(&[])));
+        assert!(!default.has_credentials(&headers(&[(CACHE_CONTROL, "no-cache")])));
+        assert!(!default.has_credentials(&headers(&[(x_api_key.clone(), "x")])));
+
+        // Configured headers are added to the built-in ones
+        let configured = KeyExtractorCanister::new(&[x_api_key.clone(), COOKIE]);
+        assert!(!configured.has_credentials(&headers(&[(CACHE_CONTROL, "no-cache")])));
+        assert_eq!(
+            configured.credential_headers.len(),
+            CREDENTIAL_HEADERS.len() + 1
+        );
+
+        for name in CREDENTIAL_HEADERS.into_iter().chain([x_api_key]) {
+            if name != "x-api-key" {
+                assert!(
+                    default.has_credentials(&headers(&[(name.clone(), "x")])),
+                    "{name}"
+                );
+            }
+            assert!(
+                configured.has_credentials(&headers(&[(name.clone(), "x")])),
+                "{name}"
+            );
         }
     }
 
@@ -823,7 +899,7 @@ mod test {
     async fn test_uncacheable_keys_bypass_cache() {
         let uncacheable = UncacheableKeys::default();
         let cache = Arc::new(
-            CacheBuilder::new_with_bypasser(KeyExtractorCanister, uncacheable.clone())
+            CacheBuilder::new_with_bypasser(uncacheable.extractor(), uncacheable.clone())
                 .build()
                 .unwrap(),
         );
@@ -883,7 +959,7 @@ mod test {
         for (version, cached) in [(Some(1), false), (Some(2), true), (None, true)] {
             let uncacheable = UncacheableKeys::default();
             let cache = Arc::new(
-                CacheBuilder::new_with_bypasser(KeyExtractorCanister, uncacheable.clone())
+                CacheBuilder::new_with_bypasser(uncacheable.extractor(), uncacheable.clone())
                     .build()
                     .unwrap(),
             );
