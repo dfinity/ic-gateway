@@ -179,8 +179,12 @@ pub fn setup_mcp(
             // (2 + 1) * 128 MiB = 384 MiB, and follows `concurrent` if that changes.
             max_stored_bytes: None,
             // $MCP_DEPLOY_ALLOWED_PLUGINS: sha256 of extra sync plugins to run
-            // besides the ones imcp2 knows: none
-            allowed_plugins: vec![],
+            // besides the ones imcp2 knows
+            allowed_plugins: vec![
+                // icp-cli-quickjs-plugin 0.1.0 (icp_js_plugin.wasm):
+                // https://github.com/dfinity/icp-cli-quickjs-plugin/releases/tag/0.1.0
+                "67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f".into(),
+            ],
             // What each sync plugin run is held to. These are the icp CLI's own
             // defaults.
             plugin_limits: PluginLimits {
