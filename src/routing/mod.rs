@@ -398,34 +398,27 @@ pub async fn setup_router(
         cli.cache
             .cache_size
             .map(|v| -> Result<_, Error> {
-                let uncacheable = cache::UncacheableKeys::new(cache::KeyExtractorCanister::new(
-                    &cli.cache.cache_credential_headers,
-                ));
-                let builder =
-                    CacheBuilder::new_with_bypasser(uncacheable.extractor(), uncacheable.clone())
-                        .cache_size(v)
-                        .max_item_size(cli.cache.cache_max_item_size)
-                        .obey_cache_control(!cli.cache.cache_disregard_cache_control)
-                        .ttl(cli.cache.cache_ttl)
-                        .max_ttl(cli.cache.cache_max_ttl)
-                        .lock_timeout(cli.cache.cache_lock_timeout)
-                        .body_timeout(cli.cache.cache_body_timeout)
-                        .xfetch_beta(cli.cache.cache_xfetch_beta)
-                        .registry(registry);
+                let builder = CacheBuilder::new(cache::KeyExtractorCanister)
+                    .cache_size(v)
+                    .max_item_size(cli.cache.cache_max_item_size)
+                    .obey_cache_control(!cli.cache.cache_disregard_cache_control)
+                    .ttl(cli.cache.cache_ttl)
+                    .max_ttl(cli.cache.cache_max_ttl)
+                    .lock_timeout(cli.cache.cache_lock_timeout)
+                    .body_timeout(cli.cache.cache_body_timeout)
+                    .xfetch_beta(cli.cache.cache_xfetch_beta)
+                    .credential_headers(&cache::credential_headers(
+                        &cli.cache.cache_credential_headers,
+                    ))
+                    .registry(registry);
 
                 let cache = Arc::new(builder.build().context("unable to build cache")?);
                 tasks.add_interval("cache", cache.clone(), Duration::from_secs(5));
 
-                // Keeps the responses that must not be shared out of the cache
+                // Keeps the responses whose caching policy is unknown out of the cache
                 Ok(ServiceBuilder::new()
                     .layer(from_fn_with_state(cache, cache::middleware))
-                    .layer(from_fn_with_state(
-                        cache::SharedCacheableState::new(
-                            !cli.cache.cache_disregard_cache_control,
-                            uncacheable,
-                        ),
-                        cache::shared_cacheable_middleware,
-                    ))
+                    .layer(from_fn(cache::cache_policy_middleware))
                     .into_inner())
             })
             .transpose()
@@ -1090,6 +1083,7 @@ mod test {
                     waf_url: None,
                     waf_file: None,
                     waf_interval: Duration::from_secs(10),
+                    waf_fail_open: None,
                 },
                 None,
             )

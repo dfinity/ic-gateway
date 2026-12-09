@@ -43,7 +43,6 @@ use crate::{
         CanisterId, RequestCtx,
         error_cause::ErrorCause,
         ic::{BNRequestMetadata, BNResponseMetadata, IcResponseStatus},
-        middleware::cache,
     },
 };
 
@@ -259,7 +258,7 @@ pub async fn middleware(
     // Gather cache info
     let cache_status = response
         .extensions_mut()
-        .remove::<CacheStatus<cache::BypassReason>>()
+        .remove::<CacheStatus>()
         .unwrap_or_default();
 
     let cache_bypass_reason_str: &'static str = match &cache_status {

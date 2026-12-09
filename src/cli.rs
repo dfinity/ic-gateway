@@ -6,7 +6,6 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use clap::{Args, Parser, builder::RangedU64ValueParser};
 use fqdn::FQDN;
 use http::{HeaderName, HeaderValue, Uri};
-use humantime::parse_duration;
 #[cfg(feature = "smtp")]
 use ic_bn_lib::smtp::cli::SmtpServerCli;
 #[cfg(feature = "acme")]
@@ -23,7 +22,7 @@ use ic_bn_lib::{
         shed::{ShedShardedCli, ShedSystemCli},
     },
     ipnet::IpNet,
-    parse_size, parse_size_decimal, parse_size_usize,
+    parse_duration, parse_size, parse_size_decimal, parse_size_usize,
     vector::cli::VectorCli,
 };
 use reqwest::Url;
@@ -580,25 +579,23 @@ pub struct Misc {
 #[derive(Args)]
 pub struct CacheConfig {
     /// Maximum size of in-memory cache in bytes. Specify a size to enable caching.
-    /// Currently the cache key is authority+port+path+query+range_header+canister_id+verification_mode
-    /// plus whether the request carries credentials (`Authorization`, `Cookie`, `x-oc-jwt`, `x-oc-api-key`
-    /// and `--cache-credential-headers`).
+    /// Currently the cache key is method+authority+path+query+canister_id+verification_mode,
+    /// the hosts that the request names (`Host`, `X-Forwarded-Host`, with the port) and the `Range`,
+    /// `If-Range`, `Accept-Encoding`, `Origin` & CORS preflight request headers.
     ///
-    /// Regardless of `--cache-disregard-cache-control` the responses with `Set-Cookie`, `Vary` or
-    /// `Cache-Control: private` or `s-maxage` (the shared TTL isn't supported) are never cached,
-    /// and neither are the responses to requests with credentials unless they're marked with
-    /// `Cache-Control: public`. Unless `--cache-disregard-cache-control` is set, `no-store` & `no-cache`
-    /// are honored anywhere in the `Cache-Control` headers, and responses are cached only if they have
-    /// at most one `max-age`, lowercase, in the first `Cache-Control` header and with a plain number.
+    /// Requests with credentials (`Authorization`, `Proxy-Authorization`, `Cookie`, `x-oc-jwt`,
+    /// `x-oc-api-key` and `--cache-credential-headers`) always bypass the cache.
+    /// Regardless of `--cache-disregard-cache-control` the responses with `Set-Cookie`,
+    /// `Vary` on request headers outside of the key, or `Cache-Control: private`, `no-store`
+    /// or `no-cache` are never cached.
     /// Responses verified with response verification v1 are never cached, since v1 doesn't
     /// certify headers and their `Cache-Control` is stripped.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 
-    /// Request headers that carry the client's credentials, in addition to `Authorization`, `Cookie`,
-    /// `x-oc-jwt` & `x-oc-api-key`, e.g. `x-api-key` if canisters authenticate clients with it.
-    /// Requests with any of them get their own cache entries, and their responses are cached
-    /// only if they're marked with `Cache-Control: public`, see `--cache-size`.
+    /// Request headers that carry the client's credentials, in addition to `Authorization`,
+    /// `Proxy-Authorization`, `Cookie`, `x-oc-jwt` & `x-oc-api-key`, e.g. `x-api-key` if canisters
+    /// authenticate clients with it. Requests with any of them bypass the cache.
     #[clap(env, long, value_delimiter = ',')]
     pub cache_credential_headers: Vec<HeaderName>,
 
@@ -606,9 +603,9 @@ pub struct CacheConfig {
     #[clap(env, long, default_value = "10MB", value_parser = parse_size_usize)]
     pub cache_max_item_size: usize,
 
-    /// Whether to disregard `Cache-Control` response headers.
-    /// The only supported values are `no-cache`/`no-store` to bypass caching
-    /// and `max-age=N` to override default TTL.
+    /// Whether to disregard the TTL that `Cache-Control` response headers set with `s-maxage=N`
+    /// or `max-age=N`, and use `--cache-ttl` for all responses instead.
+    /// `no-store`, `no-cache` & `private` are honored regardless, see `--cache-size`.
     #[clap(env, long)]
     pub cache_disregard_cache_control: bool,
 
@@ -617,7 +614,7 @@ pub struct CacheConfig {
     pub cache_ttl: Duration,
 
     /// Maximum time-to-live for the cache entries.
-    /// If `Cache-Control` header sets `max-age` higher than this - it will be capped.
+    /// If `Cache-Control` header sets `s-maxage` or `max-age` higher than this - it will be capped.
     /// Doesn't do anything when `--cache-disregard-cache-control` is enabled.
     #[clap(env, long, default_value = "1d", value_parser = parse_duration)]
     pub cache_max_ttl: Duration,
