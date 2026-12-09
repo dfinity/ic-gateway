@@ -31,6 +31,7 @@ use tracing::warn;
 use crate::routing::{
     CanisterId, RequestCtx,
     error_cause::ErrorCause,
+    ic::IcResponseStatus,
     middleware::{
         cors::{X_OC_API_KEY, X_OC_JWT},
         validate::authority_port,
@@ -164,6 +165,21 @@ fn is_shared_cacheable(headers: &HeaderMap, credentials: bool, obey_cache_contro
     }
 
     !credentials || public
+}
+
+/// Checks if the response still has the canister's caching policy.
+///
+/// Response verification v1 doesn't certify headers, so the HTTP gateway library strips
+/// `Cache-Control` from the responses verified with it, and the canister can't mark them as
+/// `private` or `no-store`. Such responses are never stored.
+///
+/// v2 strips the headers that the canister didn't certify, but it can certify `Cache-Control`.
+fn has_cache_policy(response: &Response) -> bool {
+    response
+        .extensions()
+        .get::<IcResponseStatus>()
+        .and_then(|x| x.metadata.response_verification_version)
+        .is_none_or(|v| v >= 2)
 }
 
 /// Returns the max age that the cache reads from the response, with `no-cache` & `no-store` as 0.
@@ -324,7 +340,8 @@ pub struct SharedCacheableState {
     uncacheable: UncacheableKeys,
 }
 
-/// Keeps the responses that must not be shared (see [`is_shared_cacheable`]) out of the cache.
+/// Keeps the responses that must not be shared (see [`is_shared_cacheable`]) or whose caching
+/// policy is unknown (see [`has_cache_policy`]) out of the cache.
 /// Must run right inside of the cache layer.
 ///
 /// The cache can't be told to skip a particular response, but it never stores the ones with an
@@ -352,7 +369,9 @@ pub async fn shared_cacheable_middleware(
         return response;
     }
 
-    if is_shared_cacheable(response.headers(), credentials, state.obey_cache_control) {
+    if has_cache_policy(&response)
+        && is_shared_cacheable(response.headers(), credentials, state.obey_cache_control)
+    {
         // Let the requests for this key use the cache again
         if let Some(k) = &key {
             state.uncacheable.0.invalidate(k);
@@ -397,6 +416,7 @@ mod test {
         tasks::TaskManager,
     };
     use ic_http_certification::HttpResponse as CanisterResponse;
+    use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
     use serde::Deserialize;
     use tower::Service;
 
@@ -855,6 +875,68 @@ mod test {
         );
         assert!(matches!(status().await, CacheStatus::Miss(_)));
         assert!(matches!(status().await, CacheStatus::Hit(_)));
+    }
+
+    /// Responses verified with v1 lost the canister's `Cache-Control`, so they're never stored
+    #[tokio::test]
+    async fn test_verification_v1_responses_arent_cached() {
+        for (version, cached) in [(Some(1), false), (Some(2), true), (None, true)] {
+            let uncacheable = UncacheableKeys::default();
+            let cache = Arc::new(
+                CacheBuilder::new_with_bypasser(KeyExtractorCanister, uncacheable.clone())
+                    .build()
+                    .unwrap(),
+            );
+
+            let mut router = Router::new()
+                .fallback(move || async move {
+                    let mut resp = "hello".into_response();
+                    resp.extensions_mut().insert(IcResponseStatus {
+                        streaming: false,
+                        metadata: HttpGatewayResponseMetadata {
+                            upgraded_to_update_call: false,
+                            response_verification_version: version,
+                            internal_error: None,
+                        },
+                    });
+                    resp
+                })
+                .layer(from_fn_with_state(
+                    SharedCacheableState::new(true, uncacheable),
+                    shared_cacheable_middleware,
+                ))
+                .layer(from_fn_with_state(cache, middleware));
+
+            let mut statuses = vec![];
+            for _ in 0..2 {
+                let req = Request::builder()
+                    .uri("http://foo.example/page")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = router.call(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                statuses.push(
+                    resp.extensions()
+                        .get::<CacheStatus<BypassReason>>()
+                        .cloned()
+                        .unwrap(),
+                );
+            }
+
+            if cached {
+                assert!(matches!(statuses[0], CacheStatus::Miss(_)), "{version:?}");
+                assert!(matches!(statuses[1], CacheStatus::Hit(_)), "{version:?}");
+            } else {
+                assert_eq!(
+                    statuses,
+                    vec![
+                        CacheStatus::Bypass(CacheBypassReason::SizeUnknown),
+                        CacheStatus::Bypass(CacheBypassReason::Custom(BypassReason::Uncacheable)),
+                    ],
+                    "{version:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -589,6 +589,8 @@ pub struct CacheConfig {
     /// `Cache-Control: public`. Unless `--cache-disregard-cache-control` is set, `no-store` & `no-cache`
     /// are honored anywhere in the `Cache-Control` headers, and responses are cached only if they have
     /// at most one `max-age`, lowercase, in the first `Cache-Control` header and with a plain number.
+    /// Responses verified with response verification v1 are never cached, since v1 doesn't
+    /// certify headers and their `Cache-Control` is stripped.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
 
