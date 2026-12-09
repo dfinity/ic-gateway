@@ -6,9 +6,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header::HOST};
+use http::{
+    HeaderValue, StatusCode,
+    header::{FORWARDED, HOST},
+};
 use ic_bn_lib::http::{
-    Error as HttpError, body::buffer_body, headers::X_REQUEST_ID, middleware::RequestId,
+    Error as HttpError,
+    body::buffer_body,
+    headers::{X_FORWARDED_HOST, X_REQUEST_ID},
+    middleware::RequestId,
     server::conn::ConnInfo,
 };
 use ic_http_gateway_protocol::{CanisterRequest, HttpGatewayClient, HttpGatewayRequestArgs};
@@ -21,6 +27,7 @@ use crate::routing::{
         IcResponseStatus,
         http_service::{CONTEXT, Context},
     },
+    middleware::validate::authority_port,
 };
 
 /// Whether a response can be served on a domain that requires verification
@@ -78,14 +85,31 @@ pub async fn handler(
         }
     };
 
-    // Inject Host header into inner HTTP request.
-    // HTTP2 lacks it, but canisters might expect it to be present.
-    if parts.headers.get(HOST).is_none() {
-        let host = ctx.authority.to_string();
-        if let Ok(v) = HeaderValue::from_maybe_shared(Bytes::from(host)) {
-            parts.headers.insert(HOST, v);
+    // Always send the authority (with its port, if any) as the Host header to the canister:
+    // - HTTP/2 requests might lack it, but canisters might expect it to be present
+    // - The authority could come from somewhere else than Host (`:authority`, absolute-form URI
+    //   or `X-Forwarded-Host`). The canister must see the same host that was used to pick it,
+    //   apply the policies and key the cache. Otherwise it could produce a response for some other
+    //   host, which would then be cached and served for this one.
+    // For the same reason `X-Forwarded-Host`, if the client sent one, gets the same value.
+    let host = authority_port(&parts.uri, &parts.headers).map_or_else(
+        || ctx.authority.to_string(),
+        |port| format!("{}:{port}", ctx.authority),
+    );
+
+    if let Ok(v) = HeaderValue::from_maybe_shared(Bytes::from(host)) {
+        if parts.headers.contains_key(X_FORWARDED_HOST) {
+            parts.headers.insert(X_FORWARDED_HOST, v.clone());
         }
+        parts.headers.insert(HOST, v);
+    } else {
+        parts.headers.remove(HOST);
+        parts.headers.remove(X_FORWARDED_HOST);
     }
+
+    // The gateway doesn't use the RFC 7239 `Forwarded` header, so its `host` would also be
+    // an unchecked host for the canister. The client's IP is passed in `X-Real-IP` instead.
+    parts.headers.remove(FORWARDED);
 
     let verify = state.verify_response && ctx.verify;
 

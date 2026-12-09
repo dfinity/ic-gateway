@@ -97,7 +97,8 @@ mod middleware_test {
     use super::*;
 
     const UA_BOT: &str = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)";
-    const UA_BROWSER: &str = "Mozilla/5.0 (Android 15; Mobile; SM-G556B/DS; rv:130.0) Gecko/130.0 Firefox/130.0";
+    const UA_BROWSER: &str =
+        "Mozilla/5.0 (Android 15; Mobile; SM-G556B/DS; rv:130.0) Gecko/130.0 Firefox/130.0";
 
     async fn is_bot_for(ua: Option<&[u8]>) -> bool {
         let router = Router::new()
@@ -107,7 +108,10 @@ mod middleware_test {
                 resp.extensions_mut().insert(is_bot);
                 resp
             })
-            .layer(from_fn_with_state(Arc::new(IsBotState::default()), middleware));
+            .layer(from_fn_with_state(
+                Arc::new(IsBotState::default()),
+                middleware,
+            ));
 
         let mut req = Request::new(Body::empty());
         if let Some(v) = ua {

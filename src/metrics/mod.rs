@@ -43,6 +43,7 @@ use crate::{
         CanisterId, RequestCtx,
         error_cause::ErrorCause,
         ic::{BNRequestMetadata, BNResponseMetadata, IcResponseStatus},
+        middleware::cache,
     },
 };
 
@@ -68,8 +69,8 @@ fn truncate_str(s: &str, max: usize) -> &str {
 /// Well-known codes are kept as-is, all others are collapsed into their class.
 fn status_label(status: &http::StatusCode) -> &str {
     match status.as_u16() {
-        200 | 202 | 204 | 206 | 301 | 302 | 304 | 307 | 308 | 400 | 401 | 403 | 404 | 405
-        | 408 | 413 | 429 | 451 | 500 | 502 | 503 | 504 => status.as_str(),
+        200 | 202 | 204 | 206 | 301 | 302 | 304 | 307 | 308 | 400 | 401 | 403 | 404 | 405 | 408
+        | 413 | 429 | 451 | 500 | 502 | 503 | 504 => status.as_str(),
         100..=199 => "1xx",
         200..=299 => "2xx",
         300..=399 => "3xx",
@@ -258,11 +259,11 @@ pub async fn middleware(
     // Gather cache info
     let cache_status = response
         .extensions_mut()
-        .remove::<CacheStatus>()
+        .remove::<CacheStatus<cache::BypassReason>>()
         .unwrap_or_default();
 
     let cache_bypass_reason_str: &'static str = match &cache_status {
-        CacheStatus::Bypass(v) => v.into(),
+        CacheStatus::Bypass(v) => v.clone().into_str(),
         _ => "none",
     };
 

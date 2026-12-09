@@ -5,7 +5,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::{Args, Parser, builder::RangedU64ValueParser};
 use fqdn::FQDN;
-use http::{HeaderValue, Uri};
+use http::{HeaderName, HeaderValue, Uri};
 use humantime::parse_duration;
 #[cfg(feature = "smtp")]
 use ic_bn_lib::smtp::cli::SmtpServerCli;
@@ -580,9 +580,27 @@ pub struct Misc {
 #[derive(Args)]
 pub struct CacheConfig {
     /// Maximum size of in-memory cache in bytes. Specify a size to enable caching.
-    /// Currently the cache key is authority+path+query+range_header+canister_id+verification_mode.
+    /// Currently the cache key is authority+port+path+query+range_header+canister_id+verification_mode
+    /// plus whether the request carries credentials (`Authorization`, `Cookie`, `x-oc-jwt`, `x-oc-api-key`
+    /// and `--cache-credential-headers`).
+    ///
+    /// Regardless of `--cache-disregard-cache-control` the responses with `Set-Cookie`, `Vary` or
+    /// `Cache-Control: private` or `s-maxage` (the shared TTL isn't supported) are never cached,
+    /// and neither are the responses to requests with credentials unless they're marked with
+    /// `Cache-Control: public`. Unless `--cache-disregard-cache-control` is set, `no-store` & `no-cache`
+    /// are honored anywhere in the `Cache-Control` headers, and responses are cached only if they have
+    /// at most one `max-age`, lowercase, in the first `Cache-Control` header and with a plain number.
+    /// Responses verified with response verification v1 are never cached, since v1 doesn't
+    /// certify headers and their `Cache-Control` is stripped.
     #[clap(env, long, value_parser = parse_size)]
     pub cache_size: Option<u64>,
+
+    /// Request headers that carry the client's credentials, in addition to `Authorization`, `Cookie`,
+    /// `x-oc-jwt` & `x-oc-api-key`, e.g. `x-api-key` if canisters authenticate clients with it.
+    /// Requests with any of them get their own cache entries, and their responses are cached
+    /// only if they're marked with `Cache-Control: public`, see `--cache-size`.
+    #[clap(env, long, value_delimiter = ',')]
+    pub cache_credential_headers: Vec<HeaderName>,
 
     /// Maximum size of a single cached response item in bytes. Should be less than cache_size.
     #[clap(env, long, default_value = "10MB", value_parser = parse_size_usize)]

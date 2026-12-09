@@ -32,8 +32,8 @@ use tower_http::cors::{Any, CorsLayer, preflight_request_headers};
 
 use crate::routing::{CanisterId, ErrorCause, RequestCtx, ic::IcResponseStatus};
 
-const X_OC_JWT: HeaderName = hname!("x-oc-jwt");
-const X_OC_API_KEY: HeaderName = hname!("x-oc-api-key");
+pub const X_OC_JWT: HeaderName = hname!("x-oc-jwt");
+pub const X_OC_API_KEY: HeaderName = hname!("x-oc-api-key");
 
 // Possible CORS headers in OPTIONS response
 const OPTIONS_CORS_HEADERS: [HeaderName; 5] = [
