@@ -213,9 +213,11 @@ pub async fn handler(
 
 #[cfg(test)]
 mod test {
+    use ic_bn_lib::http::headers::X_REAL_IP;
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
 
     use super::*;
+    use crate::test::{get, setup_test_router_with_canister};
 
     fn status(streaming: bool, upgraded: bool, version: Option<u16>) -> IcResponseStatus {
         IcResponseStatus {
@@ -261,5 +263,50 @@ mod test {
         // Update call that is still streaming
         assert!(!response_verified(&status(true, true, None), OK, false));
         assert!(!response_verified(&status(true, true, None), OK, true));
+    }
+
+    /// The canister gets the client's country from the gateway's GeoIP lookup in `X-Country-Code`,
+    /// never the one sent by the client.
+    #[tokio::test]
+    async fn test_router_canister_gets_country_code() {
+        let (mut router, host, client) = setup_test_router_with_canister(&[]).await;
+
+        // Some Swiss IP, trusted since the request comes from localhost
+        let swiss_ip = "77.109.180.4";
+
+        get(
+            &mut router,
+            &format!("http://{host}/cc1"),
+            &[(X_REAL_IP, swiss_ip)],
+        )
+        .await;
+
+        // A spoofed value is replaced with the looked up one
+        get(
+            &mut router,
+            &format!("http://{host}/cc2"),
+            &[(X_REAL_IP, swiss_ip), (X_COUNTRY_CODE, "US")],
+        )
+        .await;
+
+        // A spoofed value is removed if the country is unknown (localhost)
+        get(
+            &mut router,
+            &format!("http://{host}/cc3"),
+            &[(X_COUNTRY_CODE, "US")],
+        )
+        .await;
+
+        for (path, value) in [
+            ("/cc1", Some("CH".to_string())),
+            ("/cc2", Some("CH".to_string())),
+            ("/cc3", None),
+        ] {
+            assert_eq!(
+                client.header(path, X_COUNTRY_CODE.as_str()),
+                vec![value],
+                "{path}"
+            );
+        }
     }
 }
