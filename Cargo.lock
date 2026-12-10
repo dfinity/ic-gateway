@@ -4220,9 +4220,9 @@ dependencies = [
 
 [[package]]
 name = "imcp2"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "196a0c6a13bbfec501c0d2512e0f325c5fe47d556d2bb5f63d03c04515aec6a6"
+checksum = "a80560b60d32461b2aa002a8286ebecaaac144e27325b8a26095d859d6d25ba0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4251,9 +4251,9 @@ dependencies = [
 
 [[package]]
 name = "imcp2-core"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06194a77832c668afff28c11cefa9617062b992e44b9674d5a56e2ed69df0f15"
+checksum = "eab3c59154e61940fccd73cc9dc9036ce946de72c3a3be7d179ab4e3d19aa538"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
