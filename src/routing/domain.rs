@@ -31,20 +31,56 @@ static PROVIDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?<url>[^|]+?)(?:\|(?<flags>[^<]*))?(?:<(?<prio>\d+)>)?$").unwrap()
 });
 
+/// Displays a URL with its user-info masked: it may carry Basic-auth credentials,
+/// which must not end up in the logs
+struct RedactedUrl<'a>(&'a Url);
+
+impl Display for RedactedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = self.0;
+        if url.username().is_empty() && url.password().is_none() {
+            return write!(f, "{url}");
+        }
+
+        // A URL that has user-info can have it changed, so these can't fail
+        let mut url = url.clone();
+        if !url.username().is_empty() {
+            let _ = url.set_username("***");
+        }
+        if url.password().is_some() {
+            let _ = url.set_password(Some("***"));
+        }
+
+        write!(f, "{url}")
+    }
+}
+
 /// Custom domain provider URL with optional flags and priority.
 ///
 /// It is parsed from the following template by Clap: `https://foo.bar/path/to?foo=a|flag1|flag2<0>`
 /// The delimiters chosen here (|<>) are forbidden in the URL by the RFC.
-#[derive(Debug, Clone, Eq, PartialEq)]
+///
+/// The URL may carry Basic-auth credentials, so `Display` and `Debug` mask them.
+#[derive(Clone, Eq, PartialEq)]
 pub struct CustomDomainHttpProvider {
     pub url: Url,
     pub priority: u8,
     pub flags: Option<DomainFlags>,
 }
 
+impl std::fmt::Debug for CustomDomainHttpProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomDomainHttpProvider")
+            .field("url", &format_args!("{}", RedactedUrl(&self.url)))
+            .field("priority", &self.priority)
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
 impl Display for CustomDomainHttpProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (prio {})", self.url, self.priority)?;
+        write!(f, "{} (prio {})", RedactedUrl(&self.url), self.priority)?;
         if let Some(v) = self.flags {
             write!(f, " (flags: {v})")?;
         }
@@ -1025,6 +1061,36 @@ mod test {
         assert!(CustomDomainHttpProvider::from_str("http://foo/bar|prerender<x66>").is_err());
         assert!(CustomDomainHttpProvider::from_str("http://foo/bar|blah").is_err());
         assert!(CustomDomainHttpProvider::from_str("|||foo/bar|blah").is_err());
+    }
+
+    #[test]
+    fn test_custom_domain_provider_hides_credentials() {
+        let p =
+            CustomDomainHttpProvider::from_str("https://user:secret@foo/bar|prerender<3>").unwrap();
+        // The credentials are kept for the requests
+        assert_eq!(p.url.username(), "user");
+        assert_eq!(p.url.password(), Some("secret"));
+
+        for out in [p.to_string(), format!("{p:?}"), format!("{p:#?}")] {
+            assert!(!out.contains("user"), "{out}");
+            assert!(!out.contains("secret"), "{out}");
+            assert!(out.contains("https://***:***@foo/bar"), "{out}");
+        }
+        assert_eq!(
+            p.to_string(),
+            "https://***:***@foo/bar (prio 3) (flags: prerender)"
+        );
+
+        // Only the parts that are present are masked
+        let p = CustomDomainHttpProvider::from_str("https://:secret@foo/bar").unwrap();
+        assert_eq!(p.to_string(), "https://:***@foo/bar (prio 0)");
+        let p = CustomDomainHttpProvider::from_str("https://user@foo/bar").unwrap();
+        assert_eq!(p.to_string(), "https://***@foo/bar (prio 0)");
+
+        // A URL without credentials is shown as is
+        let p = CustomDomainHttpProvider::from_str("https://foo/bar?a=b").unwrap();
+        assert_eq!(p.to_string(), "https://foo/bar?a=b (prio 0)");
+        assert!(format!("{p:?}").contains("https://foo/bar?a=b"));
     }
 
     /// Custom domains can be marked critical for the gateway's health, so the
