@@ -219,7 +219,7 @@ pub async fn main(
             &mut tasks,
             &mut certificate_providers,
             &mut custom_domain_providers,
-            cli.rate_limit.rate_limit_bypass_token.clone(),
+            cli.rate_limit.bypass_token().cloned(),
         )
         .await
         .context("unable to setup Custom Domains")?;
