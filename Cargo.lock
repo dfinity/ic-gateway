@@ -3301,8 +3301,9 @@ dependencies = [
 
 [[package]]
 name = "ic-bn-lib"
-version = "0.0.0-git"
-source = "git+https://github.com/dfinity/ic-bn-lib?branch=igor%2Fbump-deps-2026-12-09#3a209a6010a6ee80e376a1ddc02e1a12668ad6b7"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5155929471b23f5967fe61ee63d3d76800266bd016e3fac3f9e393461fb1b81b"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3553,7 +3554,8 @@ dependencies = [
 [[package]]
 name = "ic-custom-domains-canister-api"
 version = "0.4.0"
-source = "git+https://github.com/dfinity/ic-bn-lib?branch=igor%2Fbump-deps-2026-12-09#3a209a6010a6ee80e376a1ddc02e1a12668ad6b7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1eda7e7526ffba0f3ea2da0880abe23b5c9497ed176d1bf02dd698b5fde7e0f4"
 dependencies = [
  "candid",
  "derive-new",
@@ -5920,7 +5922,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
