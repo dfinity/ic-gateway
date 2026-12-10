@@ -171,12 +171,19 @@ pub fn setup_mcp(
             // $MCP_DEPLOY_MAX_CONCURRENT: deploys running at once across all sessions
             concurrent: 2,
             // $MCP_DEPLOY_MAX_UPLOAD_BYTES: max size of an uploaded (compressed) archive
-            max_upload_bytes: 64 * 1024 * 1024,
-            // $MCP_DEPLOY_MAX_EXTRACTED_BYTES: max size of one bundle as extracted
-            max_extracted_bytes: 128 * 1024 * 1024,
+            max_upload_bytes: 128 * 1024 * 1024,
+            // $MCP_DEPLOY_MAX_EXTRACTED_BYTES: max size of one deploy's directory.
+            // Sized for a bundle that extracts to 256 MB: besides the extracted
+            // files (counted in whole 4 KiB blocks plus 1 KiB per entry), the
+            // directory holds a copy of each canister's module, so a bundle made
+            // up mostly of modules takes up to twice its extracted size.
+            max_extracted_bytes: 512 * 1024 * 1024,
             // $MCP_DEPLOY_MAX_STORED_BYTES: max size of all bundles held at once.
-            // `None` means one bundle per concurrent deploy plus one, i.e.
-            // (2 + 1) * 128 MiB = 384 MiB, and follows `concurrent` if that changes.
+            // `None` means one bundle per concurrent deploy plus one (arriving or
+            // waiting), i.e. (2 + 1) * 512 MiB = 1536 MiB, and follows `concurrent`
+            // if that changes. A build also holds scratch copies of the modules
+            // that are not counted here: up to half of `max_extracted_bytes` per
+            // running deploy, so the state directory needs about 2 GiB in all.
             max_stored_bytes: None,
             // $MCP_DEPLOY_ALLOWED_PLUGINS: sha256 of extra sync plugins to run
             // besides the ones imcp2 knows
