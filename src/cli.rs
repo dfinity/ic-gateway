@@ -3,6 +3,7 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
+use candid::Principal;
 use clap::{Args, Parser, builder::RangedU64ValueParser};
 use fqdn::FQDN;
 use http::{HeaderName, HeaderValue, Uri};
@@ -30,6 +31,7 @@ use reqwest::Url;
 
 use crate::{
     core::{AUTHOR_NAME, SERVICE_NAME},
+    engine_domains::MAINNET_ENGINE_CANISTER_ID,
     routing::{
         RequestType,
         domain::{CanisterAlias, CustomDomainHttpProvider},
@@ -70,6 +72,9 @@ pub struct Cli {
 
     #[command(flatten, next_help_heading = "Custom Domains")]
     pub custom_domains: Option<CustomDomainsCli>,
+
+    #[command(flatten, next_help_heading = "Engine Domains")]
+    pub engine_domains: EngineDomains,
 
     #[command(flatten, next_help_heading = "Policy")]
     pub policy: Policy,
@@ -366,6 +371,30 @@ pub struct Domain {
     /// This flag should only be used for testing purposes.
     #[clap(env, long)]
     pub domain_skip_authority_validation: bool,
+}
+
+#[derive(Args)]
+pub struct EngineDomains {
+    /// Let the engine operator of a cloud engine vouch for the custom domains of the canisters
+    /// on its subnet. When the canister's `/.well-known/ic-domains` does not list the domain,
+    /// the Custom Domains backend accepts it if the engine operator's `canisterOfDomain` maps
+    /// the domain to that canister. All DNS checks still apply. Off by default.
+    /// Has an effect only when the Custom Domains backend is configured.
+    #[clap(env, long)]
+    pub engine_domains_enable: bool,
+
+    /// Canister that maps a subnet to its engine operator (`getEngineOperatorBySubnet`)
+    #[clap(env, long, default_value = MAINNET_ENGINE_CANISTER_ID)]
+    pub engine_domains_engine_canister_id: Principal,
+
+    /// How long to cache which engine operator, if any, a canister belongs to
+    #[clap(env, long, default_value = "5m", value_parser = parse_duration)]
+    pub engine_domains_cache_ttl: Duration,
+
+    /// Timeout for asking the engine about one domain. On timeout the domain is checked as if
+    /// the flag was off.
+    #[clap(env, long, default_value = "10s", value_parser = parse_duration)]
+    pub engine_domains_timeout: Duration,
 }
 
 #[derive(Args)]
@@ -730,5 +759,35 @@ mod test {
     fn test_cli() {
         let args: Vec<&str> = vec![];
         Cli::parse_from(args);
+    }
+
+    #[test]
+    fn test_engine_domains_cli() {
+        let cli = Cli::parse_from(Vec::<&str>::new());
+        assert!(!cli.engine_domains.engine_domains_enable);
+        assert_eq!(
+            cli.engine_domains.engine_domains_engine_canister_id,
+            Principal::from_text(MAINNET_ENGINE_CANISTER_ID).unwrap()
+        );
+        assert_eq!(
+            cli.engine_domains.engine_domains_cache_ttl,
+            Duration::from_mins(5)
+        );
+
+        let cli = Cli::parse_from([
+            "test",
+            "--engine-domains-enable",
+            "--engine-domains-engine-canister-id=aaaaa-aa",
+            "--engine-domains-cache-ttl=30s",
+        ]);
+        assert!(cli.engine_domains.engine_domains_enable);
+        assert_eq!(
+            cli.engine_domains.engine_domains_engine_canister_id,
+            Principal::management_canister()
+        );
+        assert_eq!(
+            cli.engine_domains.engine_domains_cache_ttl,
+            Duration::from_secs(30)
+        );
     }
 }

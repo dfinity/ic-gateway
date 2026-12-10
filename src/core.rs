@@ -7,7 +7,19 @@ use anyhow::{Context, Error, anyhow};
 use axum::Router;
 use ic_bn_lib::{
     MAINNET_ROOT_SUBNET_ID,
-    custom_domains::{self, ProvidesCustomDomains, base::cli::CustomDomainsCli},
+    custom_domains::{
+        self, ProvidesCustomDomains,
+        backend::router::{RateLimitConfig, create_router},
+        base::{
+            cli::CustomDomainsCli,
+            types::{
+                acme::AcmeClientConfig,
+                validator::Validator,
+                worker::{Worker, WorkerConfig, WorkerMetrics},
+            },
+        },
+        client::CanisterClient,
+    },
     dns::{
         Options as DnsOptions,
         resolvers::{ApiBnResolver, Resolver},
@@ -22,7 +34,10 @@ use ic_bn_lib::{
     },
     ic_agent::identity::Secp256k1Identity,
     tasks::TaskManager,
-    tls::{ProvidesCertificates, prepare_client_config, verify::NoopServerCertVerifier},
+    tls::{
+        ProvidesCertificates, acme::instant_acme::AccountCredentials, prepare_client_config,
+        verify::NoopServerCertVerifier,
+    },
     vector::{self, VectorOptions, client::Vector},
 };
 use itertools::Itertools;
@@ -33,6 +48,7 @@ use tracing_subscriber::{EnvFilter, reload::Handle};
 
 use crate::{
     cli::Cli,
+    engine_domains::{AgentEngineLookup, EngineAwareValidator, EngineDomains},
     metrics,
     routing::{
         self,
@@ -212,6 +228,28 @@ pub async fn main(
 
     // Setup custom domains
     let custom_domains_router = if let Some(v) = &cli.custom_domains {
+        let engine_domains = if cli.engine_domains.engine_domains_enable {
+            let agent = create_agent(cli, http_service_ll.clone(), route_provider.clone(), None)
+                .await
+                .context("unable to create agent for engine domains")?;
+
+            warn!(
+                "Custom Domains: engine operators can vouch for domains (engine canister {})",
+                cli.engine_domains.engine_domains_engine_canister_id
+            );
+
+            Some(Arc::new(EngineDomains::new(
+                Arc::new(AgentEngineLookup::new(
+                    agent,
+                    cli.engine_domains.engine_domains_engine_canister_id,
+                )),
+                cli.engine_domains.engine_domains_cache_ttl,
+                cli.engine_domains.engine_domains_timeout,
+            )))
+        } else {
+            None
+        };
+
         let router = setup_custom_domains(
             v,
             dns_options,
@@ -220,6 +258,7 @@ pub async fn main(
             &mut certificate_providers,
             &mut custom_domain_providers,
             cli.rate_limit.rate_limit_bypass_token.clone(),
+            engine_domains,
         )
         .await
         .context("unable to setup Custom Domains")?;
@@ -227,6 +266,9 @@ pub async fn main(
         warn!("Custom Domains: initialized");
         Some(router)
     } else {
+        if cli.engine_domains.engine_domains_enable {
+            warn!("--engine-domains-enable has no effect without the Custom Domains backend");
+        }
         None
     };
 
@@ -486,6 +528,7 @@ pub async fn main(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn setup_custom_domains(
     cli: &CustomDomainsCli,
     dns_options: DnsOptions,
@@ -494,17 +537,31 @@ async fn setup_custom_domains(
     certificate_providers: &mut Vec<Arc<dyn ProvidesCertificates>>,
     custom_domain_providers: &mut Vec<Arc<dyn ProvidesCustomDomains>>,
     rate_limiter_bypass_token: Option<String>,
+    engine_domains: Option<Arc<EngineDomains>>,
 ) -> Result<Router, Error> {
     let token = tasks.token();
-    let (workers, router, client) = custom_domains::backend::setup(
-        cli,
-        dns_options,
-        token,
-        HOSTNAME.get().unwrap(),
-        metrics_registry.clone(),
-        rate_limiter_bypass_token,
-    )
-    .await?;
+
+    let (workers, router, client) = if let Some(engine_domains) = engine_domains {
+        setup_custom_domains_with_engines(
+            cli,
+            dns_options,
+            token,
+            metrics_registry,
+            rate_limiter_bypass_token,
+            engine_domains,
+        )
+        .await?
+    } else {
+        custom_domains::backend::setup(
+            cli,
+            dns_options,
+            token,
+            HOSTNAME.get().unwrap(),
+            metrics_registry.clone(),
+            rate_limiter_bypass_token,
+        )
+        .await?
+    };
 
     for (i, worker) in workers.into_iter().enumerate() {
         tasks.add(&format!("custom_domains_worker_{i}"), Arc::new(worker));
@@ -515,4 +572,86 @@ async fn setup_custom_domains(
     custom_domain_providers.push(client);
 
     Ok(router)
+}
+
+/// Same as `custom_domains::backend::setup`, but the workers and the API use a validator
+/// that lets engine operators vouch for domains.
+///
+/// `ic-bn-lib` builds its validator inside `setup` and does not let the caller swap it.
+/// Until it does, the library `setup` runs against a throwaway metrics registry only to get
+/// the canister client (whose cipher and agent stay inside the library), and the workers,
+/// ACME client and router are built again here around the wrapped validator.
+async fn setup_custom_domains_with_engines(
+    cli: &CustomDomainsCli,
+    dns_options: DnsOptions,
+    token: CancellationToken,
+    metrics_registry: &Registry,
+    rate_limiter_bypass_token: Option<String>,
+    engine_domains: Arc<EngineDomains>,
+) -> Result<(Vec<Worker>, Router, Arc<CanisterClient>), Error> {
+    let (_, _, client) = custom_domains::backend::setup(
+        cli,
+        dns_options.clone(),
+        token.clone(),
+        HOSTNAME.get().unwrap(),
+        Registry::new(),
+        rate_limiter_bypass_token.clone(),
+    )
+    .await?;
+
+    let validator = Arc::new(EngineAwareValidator::new(
+        Arc::new(
+            Validator::new(
+                cli.custom_domains_delegation_domain.clone(),
+                cli.custom_domains_validation_domains.clone(),
+                dns_options.clone(),
+            )
+            .context("unable to create validator")?,
+        ),
+        engine_domains,
+    ));
+
+    let acme_client = {
+        let creds = tokio::fs::read(&cli.custom_domains_acme_account)
+            .await
+            .context("unable to read ACME credentials from disk")?;
+        let creds: AccountCredentials =
+            serde_json::from_slice(&creds).context("unable to parse ACME credentials as JSON")?;
+
+        let cfg = AcmeClientConfig::new(cli.custom_domains_cloudflare_token.clone())
+            .with_acme_url(cli.custom_domains_acme_url.clone())
+            .with_credentials(creds)
+            .with_cloudflare_url(cli.custom_domains_cloudflare_url.clone())
+            .with_delegation_domain(cli.custom_domains_delegation_domain.to_string())
+            .with_dns_options(dns_options);
+
+        Arc::new(cfg.build().await.context("unable to build ACME client")?)
+    };
+
+    let metrics = Arc::new(WorkerMetrics::new(metrics_registry));
+    let hostname = HOSTNAME.get().unwrap();
+    let workers = (0..cli.custom_domains_workers_count)
+        .map(|i| {
+            Worker::new(
+                format!("{hostname}-{i}"),
+                client.clone(),
+                validator.clone(),
+                acme_client.clone(),
+                WorkerConfig::default(),
+                metrics.clone(),
+                token.clone(),
+            )
+        })
+        .collect();
+
+    let router = create_router(
+        client.clone(),
+        validator,
+        metrics_registry.clone(),
+        RateLimitConfig::default(),
+        false,
+        rate_limiter_bypass_token,
+    );
+
+    Ok((workers, router, client))
 }
