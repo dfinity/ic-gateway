@@ -7,15 +7,19 @@ use axum::{
 };
 use bytes::Bytes;
 use http::{
-    HeaderValue, StatusCode,
+    HeaderName, HeaderValue, StatusCode,
     header::{FORWARDED, HOST},
 };
-use ic_bn_lib::http::{
-    Error as HttpError,
-    body::buffer_body,
-    headers::{X_FORWARDED_HOST, X_REQUEST_ID},
-    middleware::RequestId,
-    server::conn::ConnInfo,
+use ic_bn_lib::{
+    geoip::CountryCode,
+    hname,
+    http::{
+        Error as HttpError,
+        body::buffer_body,
+        headers::{X_FORWARDED_HOST, X_REQUEST_ID},
+        middleware::RequestId,
+        server::conn::ConnInfo,
+    },
 };
 use ic_http_gateway_protocol::{CanisterRequest, HttpGatewayClient, HttpGatewayRequestArgs};
 
@@ -29,6 +33,9 @@ use crate::routing::{
     },
     middleware::validate::authority_port,
 };
+
+/// Client's country code from the GeoIP lookup
+pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
 /// Whether a response can be served on a domain that requires verification
 fn response_verified(
@@ -110,6 +117,21 @@ pub async fn handler(
     // The gateway doesn't use the RFC 7239 `Forwarded` header, so its `host` would also be
     // an unchecked host for the canister. The client's IP is passed in `X-Real-IP` instead.
     parts.headers.remove(FORWARDED);
+
+    // Pass the client's country to the canister if available
+    match parts
+        .extensions
+        .get::<CountryCode>()
+        .and_then(|x| HeaderValue::from_str(x).ok())
+    {
+        Some(v) => {
+            parts.headers.insert(X_COUNTRY_CODE, v);
+        }
+        None => {
+            // Drop any client-supplied country code
+            parts.headers.remove(X_COUNTRY_CODE);
+        }
+    }
 
     let verify = state.verify_response && ctx.verify;
 

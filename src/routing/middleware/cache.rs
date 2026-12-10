@@ -455,7 +455,11 @@ mod test {
     };
     use http_body_util::{BodyExt, Full};
     use ic_bn_lib::{
-        http::{ClientHttp, Error as HttpError, headers::X_FORWARDED_HOST, server::conn::ConnInfo},
+        http::{
+            ClientHttp, Error as HttpError,
+            headers::{X_FORWARDED_HOST, X_REAL_IP},
+            server::conn::ConnInfo,
+        },
         ic_agent::agent::ReplyResponse,
         ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
         network::Addr,
@@ -470,7 +474,10 @@ mod test {
     use ic_bn_lib::http::cache::{CacheBuilder, CacheBypassReason};
 
     use super::*;
-    use crate::test::{generate_response, setup_test_router_with_http_client};
+    use crate::{
+        routing::ic::handler::X_COUNTRY_CODE,
+        test::{generate_response, setup_test_router_with_http_client},
+    };
 
     fn headers(v: &[(HeaderName, &'static str)]) -> HeaderMap {
         v.iter()
@@ -606,6 +613,51 @@ mod test {
         .await;
 
         (router, domains[0].clone(), client)
+    }
+
+    /// The canister gets the client's country from the gateway's GeoIP lookup in `X-Country-Code`,
+    /// never the one sent by the client.
+    #[tokio::test]
+    async fn test_router_canister_gets_country_code() {
+        let (mut router, host, client) = setup().await;
+
+        // Some Swiss IP, trusted since the request comes from localhost
+        let swiss_ip = "77.109.180.4";
+
+        get(
+            &mut router,
+            &format!("http://{host}/cc1"),
+            &[(X_REAL_IP, swiss_ip)],
+        )
+        .await;
+
+        // A spoofed value is replaced with the looked up one
+        get(
+            &mut router,
+            &format!("http://{host}/cc2"),
+            &[(X_REAL_IP, swiss_ip), (X_COUNTRY_CODE, "US")],
+        )
+        .await;
+
+        // A spoofed value is removed if the country is unknown (localhost)
+        get(
+            &mut router,
+            &format!("http://{host}/cc3"),
+            &[(X_COUNTRY_CODE, "US")],
+        )
+        .await;
+
+        for (path, value) in [
+            ("/cc1", Some("CH".to_string())),
+            ("/cc2", Some("CH".to_string())),
+            ("/cc3", None),
+        ] {
+            assert_eq!(
+                client.header(path, X_COUNTRY_CODE.as_str()),
+                vec![value],
+                "{path}"
+            );
+        }
     }
 
     /// The canister always gets the authority that the gateway used to pick it & key the cache

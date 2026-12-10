@@ -21,3 +21,5 @@ profile.json*
 *.deb
 
 build-linux.sh
+denylist_seed.json
+root_key.der
