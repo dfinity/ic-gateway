@@ -42,13 +42,13 @@ impl Display for RedactedUrl<'_> {
             return write!(f, "{url}");
         }
 
-        // A URL that has user-info can have it changed, so these can't fail
+        // A URL that has user-info can have it changed, so these shouldn't fail. Should they,
+        // the URL isn't shown at all rather than with its credentials.
         let mut url = url.clone();
-        if !url.username().is_empty() {
-            let _ = url.set_username("***");
-        }
-        if url.password().is_some() {
-            let _ = url.set_password(Some("***"));
+        let masked = (url.username().is_empty() || url.set_username("***").is_ok())
+            && (url.password().is_none() || url.set_password(Some("***")).is_ok());
+        if !masked {
+            return write!(f, "<URL with credentials>");
         }
 
         write!(f, "{url}")
