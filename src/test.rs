@@ -1,36 +1,45 @@
 #![allow(clippy::missing_panics_doc)]
 
-use std::sync::Arc;
+use std::{
+    net::SocketAddr,
+    str::FromStr,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Error;
 use async_trait::async_trait;
 use axum::{Router, body::Body as AxumBody, response::Response};
 use bytes::Bytes;
-use candid::Encode;
+use candid::{CandidType, Decode, Encode};
 use clap::Parser;
 use fqdn::fqdn;
 use http::{
-    Request, StatusCode,
+    HeaderName, HeaderValue, Request, StatusCode, Uri,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use http_body_util::{BodyExt, Full};
 use ic_bn_lib::{
     custom_domains::{CustomDomain, ProvidesCustomDomains},
     health::HealthManager,
-    http::{Client, ClientHttp, Error as HttpError, middleware::waf::WafLayer},
+    http::{
+        Client, ClientHttp, Error as HttpError, middleware::waf::WafLayer, server::conn::ConnInfo,
+    },
     ic_agent::{
         Agent,
         agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
     },
-    ic_transport_types::QueryResponse,
+    ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
+    network::Addr,
     principal,
     tasks::TaskManager,
 };
 use ic_http_certification::HttpResponse;
 use prometheus::Registry;
 use rand::{Rng, SeedableRng};
+use serde::Deserialize;
 use serde_cbor::to_vec;
 use tokio_util::sync::CancellationToken;
+use tower::Service;
 use tracing_subscriber::{EnvFilter, reload};
 
 use crate::{
@@ -205,4 +214,139 @@ pub async fn setup_test_router_with_waf(
     .unwrap();
 
     (router, domains)
+}
+
+/// The fields of the canister's `http_request` argument that we're interested in
+#[derive(CandidType, Deserialize)]
+struct HttpRequestArgs {
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+/// Fake IC that records the `http_request` queries and answers them, e.g. to inspect
+/// the request that the canister gets.
+/// The headers of the canister's response depend on the path (see the cache tests).
+#[derive(Debug, Default)]
+pub struct CanisterClient {
+    /// URL & headers of each request
+    requests: Mutex<Vec<(String, Vec<(String, String)>)>>,
+}
+
+impl CanisterClient {
+    /// Number of requests for the URL
+    pub fn calls(&self, url: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.0 == url)
+            .count()
+    }
+
+    /// Value of the given header in each request for the URL
+    pub fn header(&self, url: &str, name: &str) -> Vec<Option<String>> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.0 == url)
+            .map(|x| {
+                x.1.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+            .collect()
+    }
+
+    /// Value of the `Host` header in each request for the URL
+    pub fn hosts(&self, url: &str) -> Vec<Option<String>> {
+        self.header(url, "host")
+    }
+}
+
+#[async_trait]
+impl ClientHttp<Full<Bytes>> for CanisterClient {
+    async fn execute(&self, req: Request<Full<Bytes>>) -> Result<Response<AxumBody>, HttpError> {
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let envelope: Envelope = serde_cbor::from_slice(&body).unwrap();
+        let EnvelopeContent::Query { arg, .. } = envelope.content.into_owned() else {
+            return Ok(generate_response(16));
+        };
+
+        let request = Decode!(&arg, HttpRequestArgs).unwrap();
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request.url.clone(), request.headers.clone()));
+
+        let headers = match request.url.as_str() {
+            "/set-cookie" => vec![("set-cookie", "session=secret")],
+            "/private" => vec![("cache-control", "private, max-age=60")],
+            "/vary" => vec![("vary", "accept-language")],
+            "/public" => vec![("cache-control", "public, max-age=60")],
+            "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
+            "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
+            "/upper-max-age" => vec![("cache-control", "public, MAX-AGE=0")],
+            "/quoted-max-age" => vec![(
+                "cache-control",
+                "public, ext=\"a, max-age=60, b\", max-age=0",
+            )],
+            _ => vec![],
+        };
+
+        let response = HttpResponse::builder()
+            .with_headers(
+                headers
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
+            )
+            .with_body(b"hello".to_vec())
+            .build();
+
+        let reply = QueryResponse::Replied {
+            reply: ReplyResponse {
+                arg: Encode!(&response).unwrap(),
+            },
+            signatures: vec![],
+        };
+
+        Ok(Response::builder()
+            .header(CONTENT_TYPE, "application/cbor")
+            .body(AxumBody::from(serde_cbor::to_vec(&reply).unwrap()))
+            .unwrap())
+    }
+}
+
+/// Sends a GET request with the given headers from localhost and checks that it succeeded
+pub async fn get(router: &mut Router, uri: &str, headers: &[(HeaderName, &str)]) -> Response {
+    let mut req = Request::new(AxumBody::empty());
+    *req.uri_mut() = Uri::try_from(uri).unwrap();
+    for (k, v) in headers {
+        req.headers_mut()
+            .insert(k.clone(), HeaderValue::from_str(v).unwrap());
+    }
+    req.extensions_mut().insert(Arc::new(ConnInfo {
+        remote_addr: Addr::Tcp(SocketAddr::from_str("127.0.0.1:12345").unwrap()),
+        ..Default::default()
+    }));
+
+    let resp = router.call(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    resp
+}
+
+/// Creates a test router that queries a [`CanisterClient`] and returns it along with
+/// one of the domains that it serves and the client
+pub async fn setup_test_router_with_canister(
+    extra_args: &[&str],
+) -> (Router, String, Arc<CanisterClient>) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let client = Arc::new(CanisterClient::default());
+    let (router, domains) =
+        setup_test_router_with_http_client(&mut TaskManager::new(), client.clone(), extra_args)
+            .await;
+
+    (router, domains[0].clone(), client)
 }

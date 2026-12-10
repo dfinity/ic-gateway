@@ -444,33 +444,23 @@ pub async fn shared_cacheable_middleware(
 
 #[cfg(test)]
 mod test {
-    use std::{net::SocketAddr, str::FromStr, sync::Mutex};
+    use std::sync::Mutex;
 
-    use async_trait::async_trait;
     use axum::{Router, body::to_bytes};
-    use candid::{CandidType, Decode, Encode};
     use http::{
-        HeaderValue, Uri,
-        header::{CONTENT_TYPE, FORWARDED, HOST},
+        HeaderValue,
+        header::{FORWARDED, HOST},
     };
-    use http_body_util::{BodyExt, Full};
-    use ic_bn_lib::{
-        http::{ClientHttp, Error as HttpError, headers::X_FORWARDED_HOST, server::conn::ConnInfo},
-        ic_agent::agent::ReplyResponse,
-        ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
-        network::Addr,
-        tasks::TaskManager,
-    };
-    use ic_http_certification::HttpResponse as CanisterResponse;
+    use http_body_util::BodyExt;
+    use ic_bn_lib::http::headers::X_FORWARDED_HOST;
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
-    use serde::Deserialize;
     use tower::Service;
 
     use axum::middleware::from_fn_with_state;
     use ic_bn_lib::http::cache::{CacheBuilder, CacheBypassReason};
 
     use super::*;
-    use crate::test::{generate_response, setup_test_router_with_http_client};
+    use crate::test::{CanisterClient, get, setup_test_router_with_canister};
 
     fn headers(v: &[(HeaderName, &'static str)]) -> HeaderMap {
         v.iter()
@@ -478,134 +468,9 @@ mod test {
             .collect()
     }
 
-    /// The fields of the canister's `http_request` argument that we're interested in
-    #[derive(CandidType, Deserialize)]
-    struct CanisterRequest {
-        url: String,
-        headers: Vec<(String, String)>,
-    }
-
-    /// Fake IC that records the `http_request` queries and answers them.
-    /// The headers of the canister's response depend on the path.
-    #[derive(Debug, Default)]
-    struct CanisterClient {
-        /// URL & headers of each request
-        requests: Mutex<Vec<(String, Vec<(String, String)>)>>,
-    }
-
-    impl CanisterClient {
-        fn calls(&self, url: &str) -> usize {
-            self.requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|x| x.0 == url)
-                .count()
-        }
-
-        /// Value of the given header in each request for the URL
-        fn header(&self, url: &str, name: &str) -> Vec<Option<String>> {
-            self.requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|x| x.0 == url)
-                .map(|x| {
-                    x.1.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                        .map(|(_, v)| v.clone())
-                })
-                .collect()
-        }
-
-        fn hosts(&self, url: &str) -> Vec<Option<String>> {
-            self.header(url, "host")
-        }
-    }
-
-    #[async_trait]
-    impl ClientHttp<Full<Bytes>> for CanisterClient {
-        async fn execute(&self, req: Request<Full<Bytes>>) -> Result<Response, HttpError> {
-            let body = req.into_body().collect().await.unwrap().to_bytes();
-            let envelope: Envelope = serde_cbor::from_slice(&body).unwrap();
-            let EnvelopeContent::Query { arg, .. } = envelope.content.into_owned() else {
-                return Ok(generate_response(16));
-            };
-
-            let request = Decode!(&arg, CanisterRequest).unwrap();
-            self.requests
-                .lock()
-                .unwrap()
-                .push((request.url.clone(), request.headers.clone()));
-
-            let headers = match request.url.as_str() {
-                "/set-cookie" => vec![("set-cookie", "session=secret")],
-                "/private" => vec![("cache-control", "private, max-age=60")],
-                "/vary" => vec![("vary", "accept-language")],
-                "/public" => vec![("cache-control", "public, max-age=60")],
-                "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
-                "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
-                "/upper-max-age" => vec![("cache-control", "public, MAX-AGE=0")],
-                "/quoted-max-age" => vec![(
-                    "cache-control",
-                    "public, ext=\"a, max-age=60, b\", max-age=0",
-                )],
-                _ => vec![],
-            };
-
-            let response = CanisterResponse::builder()
-                .with_headers(
-                    headers
-                        .into_iter()
-                        .map(|(k, v)| (k.into(), v.into()))
-                        .collect(),
-                )
-                .with_body(b"hello".to_vec())
-                .build();
-
-            let reply = QueryResponse::Replied {
-                reply: ReplyResponse {
-                    arg: Encode!(&response).unwrap(),
-                },
-                signatures: vec![],
-            };
-
-            Ok(Response::builder()
-                .header(CONTENT_TYPE, "application/cbor")
-                .body(Body::from(serde_cbor::to_vec(&reply).unwrap()))
-                .unwrap())
-        }
-    }
-
-    async fn get(router: &mut Router, uri: &str, headers: &[(HeaderName, &str)]) -> Response {
-        let mut req = Request::new(Body::empty());
-        *req.uri_mut() = Uri::try_from(uri).unwrap();
-        for (k, v) in headers {
-            req.headers_mut()
-                .insert(k.clone(), HeaderValue::from_str(v).unwrap());
-        }
-        req.extensions_mut().insert(Arc::new(ConnInfo {
-            remote_addr: Addr::Tcp(SocketAddr::from_str("127.0.0.1:12345").unwrap()),
-            ..Default::default()
-        }));
-
-        let resp = router.call(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-        resp
-    }
-
     async fn setup() -> (Router, String, Arc<CanisterClient>) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let client = Arc::new(CanisterClient::default());
-        let (router, domains) = setup_test_router_with_http_client(
-            &mut TaskManager::new(),
-            client.clone(),
-            &["--cache-credential-headers", "X-Api-Key,x-auth-token"],
-        )
-        .await;
-
-        (router, domains[0].clone(), client)
+        setup_test_router_with_canister(&["--cache-credential-headers", "X-Api-Key,x-auth-token"])
+            .await
     }
 
     /// The canister always gets the authority that the gateway used to pick it & key the cache

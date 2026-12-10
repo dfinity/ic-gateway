@@ -547,7 +547,9 @@ pub struct Misc {
     #[clap(env, long, default_value = hostname::get().unwrap().into_string().unwrap())]
     pub hostname: String,
 
-    /// Path to a GeoIP database
+    /// Path to a GeoIP database.
+    /// If set, the client's country code is also passed to the canisters
+    /// in the `X-Country-Code` request header.
     #[clap(env, long)]
     pub geoip_db: Option<PathBuf>,
 
