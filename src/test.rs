@@ -34,7 +34,7 @@ use ic_bn_lib::{
 };
 use ic_http_certification::HttpResponse;
 use prometheus::Registry;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, rngs::SmallRng};
 use serde::Deserialize;
 use serde_cbor_2::to_vec;
 use tokio_util::sync::CancellationToken;
@@ -135,7 +135,7 @@ pub async fn setup_test_router_with_waf(
     waf_layer: Option<WafLayer>,
 ) -> (Router, Vec<String>) {
     // SmallRng is Send which we require
-    let mut rng = rand::rngs::SmallRng::from_entropy();
+    let mut rng: SmallRng = rand::make_rng();
 
     // Generate 1k custom domains
     let rgx_domains =

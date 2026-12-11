@@ -686,7 +686,7 @@ mod test {
         network::Addr,
         uuid::Uuid,
     };
-    use rand::{seq::SliceRandom, thread_rng};
+    use rand::seq::IndexedRandom;
     use std::{
         net::{IpAddr, SocketAddr},
         str::FromStr,
@@ -803,7 +803,7 @@ mod test {
     async fn test_setup_router() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
 
         // Create the test router
         let mut tasks = TaskManager::new();

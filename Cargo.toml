@@ -18,24 +18,24 @@ tokio_console = ["dep:console-subscriber"]
 debug = []
 
 [dependencies]
-ahash = "0.8.11"
-bytes = "1.10.0"
+ahash = "0.8.17"
+bytes = "1.12.2"
 axum-extra = { version = "0.12.6", features = ["middleware"] }
-anyhow = "1.0.93"
-arc-swap = "1.7.1"
-async-trait = "0.1.83"
-axum = { version = "0.8.1", features = ["macros"] }
-candid = "0.10.10"
-clap = { version = "4.5.20", features = ["derive", "string", "env"] }
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["macros"] }
+candid = "0.10.42"
+clap = { version = "4.6.10", features = ["derive", "string", "env"] }
 console-subscriber = { version = "0.5.0", optional = true }
-ctrlc = { version = "3.4.5", features = ["termination"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 derive-new = "0.7.0"
-fqdn = { version = "0.5.2", features = ["serde"] }
-futures = "0.3.31"
-hostname = "0.4.0"
-http = "1.3.1"
-http-body = "1.0.1"
-http-body-util = "0.1.2"
+fqdn = { version = "0.5.3", features = ["serde"] }
+futures = "0.3.34"
+hostname = "0.4.2"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
 ic-bn-lib = { version = "0.12", features = [
     "acme-dns",
     "cert-providers",
@@ -44,18 +44,18 @@ ic-bn-lib = { version = "0.12", features = [
     "custom-domains",
     "vector",
 ] }
-ic-http-certification = { version = "4", optional = true }
+ic-http-certification = { version = "4.0.2", optional = true }
 ic-http-gateway-protocol = "0.7"
 imcp2 = { version = "0.9", optional = true }
-isbot = "0.1"
+isbot = "0.1.3"
 itertools = "0.15.0"
-lazy_static = "1.5.0"
-moka = { version = "0.12.8", features = ["sync", "future"] }
+lazy_static = "1.5.1"
+moka = { version = "0.12.16", features = ["sync", "future"] }
 prometheus = "0.14.0"
-rand = { version = "0.8.5", features = ["small_rng"] }
-rand_regex = { version = "0.17.0", optional = true }
-regex = "1.11.1"
-reqwest = { version = "0.13.2", default-features = false, features = [
+rand = "0.10.5"
+rand_regex = { version = "0.19.0", optional = true }
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = [
     "http2",
     "rustls",
     "hickory-dns",
@@ -67,44 +67,48 @@ rustls = { version = "0.23.48", default-features = false, features = [
     "std",
     "brotli",
 ] }
-serde = "1.0.214"
+serde = "1.0.230"
 serde_cbor_2 = "0.13.0"
-serde_json = "1.0.132"
-sha2 = "0.11.0"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 strum = { version = "0.28.0", features = ["derive"] }
-thiserror = "2.0"
+thiserror = "2.0.18"
 tikv-jemallocator = "0.8.0"
 tikv-jemalloc-ctl = { version = "0.8.0", features = ["stats"] }
-time = { version = "0.3.47", features = ["macros", "serde"] }
-tokio = { version = "1.45.0", features = ["full", "tracing"] }
-tokio-util = { version = "0.7.12", features = ["full"] }
-tower = { version = "0.5.1", features = ["limit"] }
-tower-http = { version = "0.7", features = ["cors", "compression-full"] }
-tracing = "0.1.40"
-tracing-core = "0.1.32"
+time = { version = "0.3.55", features = ["macros", "serde"] }
+tokio = { version = "1.54.1", features = ["full", "tracing"] }
+tokio-util = { version = "0.7.20", features = ["full"] }
+tower = { version = "0.5.3", features = ["limit"] }
+tower-http = { version = "0.7.1", features = ["cors", "compression-full"] }
+tracing = "0.1.44"
+tracing-core = "0.1.36"
 tracing-serde = "0.2.0"
-tracing-subscriber = { version = "0.3.18", features = [
+tracing-subscriber = { version = "0.3.23", features = [
     "env-filter",
     "fmt",
     "json",
 ] }
-url = "2.5.3"
+url = "2.5.9"
 urlencoding = "2.1.3"
 woothee = "0.13.0"
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
+criterion = { version = "0.8.2", features = ["html_reports", "async_tokio"] }
 hex = "0.4.3"
-httptest = "0.16.1"
-ic-http-certification = "4"
+httptest = "0.16.4"
+ic-http-certification = "4.0.2"
 mockall = "0.15.0"
 nix = { version = "0.32.0", features = ["signal"] }
-pocket-ic = "=13.0.0"
-rand_regex = "0.17.0"
+# pocket-ic 16.x requires thiserror =2.0.18. That holds the whole lockfile, the
+# binary included, at that version, and keeps out crates that need a newer one,
+# such as ic-ed25519 0.7. dfinity/ic master has relaxed it, so update pocket-ic
+# once a newer one is out (and the PocketIC server in run-tests.sh with it).
+pocket-ic = "=16.1.0"
+rand_regex = "0.19.0"
 serde_bytes = "0.11.19"
 serde_cbor_2 = "0.13.0"
-tempfile = "3.18.0"
-wat = "1.228.0"
+tempfile = "3.27.0"
+wat = "1.264.0"
 
 [profile.release]
 strip = "symbols"

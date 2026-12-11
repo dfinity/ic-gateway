@@ -5,7 +5,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use http::Uri;
 use ic_bn_lib::{http::server::conn::ConnInfo, tasks::TaskManager};
 use ic_gateway::test::setup_test_router;
-use rand::{seq::SliceRandom, thread_rng};
+use rand::seq::IndexedRandom;
 use tower::Service;
 
 fn create_request(domain: &str, path: &str) -> Request {
@@ -22,7 +22,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         .install_default()
         .unwrap();
 
-    let mut rng = thread_rng();
+    let mut rng = rand::rng();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
