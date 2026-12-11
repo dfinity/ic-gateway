@@ -68,7 +68,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
     "brotli",
 ] }
 serde = "1.0.214"
-serde_cbor = "0.11.2"
+serde_cbor_2 = "0.13.0"
 serde_json = "1.0.132"
 sha2 = "0.11.0"
 strum = { version = "0.28.0", features = ["derive"] }
@@ -102,7 +102,7 @@ nix = { version = "0.32.0", features = ["signal"] }
 pocket-ic = "=13.0.0"
 rand_regex = "0.17.0"
 serde_bytes = "0.11.19"
-serde_cbor = "0.11.2"
+serde_cbor_2 = "0.13.0"
 tempfile = "3.18.0"
 wat = "1.228.0"
 

@@ -36,7 +36,7 @@ use ic_http_certification::HttpResponse;
 use prometheus::Registry;
 use rand::{Rng, SeedableRng};
 use serde::Deserialize;
-use serde_cbor::to_vec;
+use serde_cbor_2::to_vec;
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 use tracing_subscriber::{EnvFilter, reload};
@@ -269,7 +269,7 @@ impl CanisterClient {
 impl ClientHttp<Full<Bytes>> for CanisterClient {
     async fn execute(&self, req: Request<Full<Bytes>>) -> Result<Response<AxumBody>, HttpError> {
         let body = req.into_body().collect().await.unwrap().to_bytes();
-        let envelope: Envelope = serde_cbor::from_slice(&body).unwrap();
+        let envelope: Envelope = serde_cbor_2::from_slice(&body).unwrap();
         let EnvelopeContent::Query { arg, .. } = envelope.content.into_owned() else {
             return Ok(generate_response(16));
         };
@@ -320,7 +320,7 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
 
         Ok(Response::builder()
             .header(CONTENT_TYPE, "application/cbor")
-            .body(AxumBody::from(serde_cbor::to_vec(&reply).unwrap()))
+            .body(AxumBody::from(serde_cbor_2::to_vec(&reply).unwrap()))
             .unwrap())
     }
 }

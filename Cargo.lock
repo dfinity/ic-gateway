@@ -3447,7 +3447,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_bytes",
- "serde_cbor",
+ "serde_cbor_2",
  "serde_json",
  "sha2 0.11.3",
  "strum 0.28.0",
