@@ -657,7 +657,7 @@ pub async fn setup_router(
                     50,
                     100,
                     crate::routing::error_cause::RateLimitCause::Normal,
-                    cli.rate_limit.rate_limit_bypass_token.as_ref().map_or_else(
+                    cli.rate_limit.bypass_token().map_or_else(
                         || RateLimitBypasser::Never(NeverBypasser),
                         |x| RateLimitBypasser::Token(TokenBypasser::new(x.clone())),
                     ),

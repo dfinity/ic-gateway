@@ -546,7 +546,9 @@ pub struct Misc {
     #[clap(env, long, default_value = hostname::get().unwrap().into_string().unwrap())]
     pub hostname: String,
 
-    /// Path to a GeoIP database
+    /// Path to a GeoIP database.
+    /// If set, the client's country code is also passed to the canisters
+    /// in the `X-Country-Code` request header.
     #[clap(env, long)]
     pub geoip_db: Option<PathBuf>,
 
@@ -664,9 +666,20 @@ pub struct Cors {
 
 #[derive(Args)]
 pub struct RateLimit {
-    /// Bypass token for rate-limiter that should be sent in `x-ratelimit-bypass-token` header
+    /// Bypass token for rate-limiter that should be sent in `x-ratelimit-bypass-token` header.
+    /// An empty one (e.g. a blank environment variable) means no bypass.
     #[clap(env, long)]
     pub rate_limit_bypass_token: Option<String>,
+}
+
+impl RateLimit {
+    /// The bypass token, if a non-blank one is set. A blank one counts as unset: it would let
+    /// any request with an empty `x-ratelimit-bypass-token` header bypass the rate limits.
+    pub fn bypass_token(&self) -> Option<&String> {
+        self.rate_limit_bypass_token
+            .as_ref()
+            .filter(|x| !x.trim().is_empty())
+    }
 }
 
 #[derive(Args)]
@@ -727,5 +740,23 @@ mod test {
     fn test_cli() {
         let args: Vec<&str> = vec![];
         Cli::parse_from(args);
+    }
+
+    #[test]
+    fn test_blank_bypass_token_is_unset() {
+        let token = |v: &str| {
+            Cli::parse_from(["ic-gateway", "--rate-limit-bypass-token", v])
+                .rate_limit
+                .bypass_token()
+                .cloned()
+        };
+
+        assert_eq!(token(""), None);
+        assert_eq!(token("   "), None);
+        assert_eq!(token("foo"), Some("foo".into()));
+        assert_eq!(
+            Cli::parse_from(["ic-gateway"]).rate_limit.bypass_token(),
+            None
+        );
     }
 }
