@@ -18,16 +18,15 @@ use http::{
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use http_body_util::{BodyExt, Full};
+#[cfg(feature = "mcp")]
+use ic_bn_lib::ic_agent::Agent;
 use ic_bn_lib::{
     custom_domains::{CustomDomain, ProvidesCustomDomains},
     health::HealthManager,
     http::{
         Client, ClientHttp, Error as HttpError, middleware::waf::WafLayer, server::conn::ConnInfo,
     },
-    ic_agent::{
-        Agent,
-        agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
-    },
+    ic_agent::agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
     ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
     network::Addr,
     principal,
@@ -35,9 +34,9 @@ use ic_bn_lib::{
 };
 use ic_http_certification::HttpResponse;
 use prometheus::Registry;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, rngs::SmallRng};
 use serde::Deserialize;
-use serde_cbor::to_vec;
+use serde_cbor_2::to_vec;
 use tokio_util::sync::CancellationToken;
 use tower::Service;
 use tracing_subscriber::{EnvFilter, reload};
@@ -136,7 +135,7 @@ pub async fn setup_test_router_with_waf(
     waf_layer: Option<WafLayer>,
 ) -> (Router, Vec<String>) {
     // SmallRng is Send which we require
-    let mut rng = rand::rngs::SmallRng::from_entropy();
+    let mut rng: SmallRng = rand::make_rng();
 
     // Generate 1k custom domains
     let rgx_domains =
@@ -225,7 +224,9 @@ struct HttpRequestArgs {
 
 /// Fake IC that records the `http_request` queries and answers them, e.g. to inspect
 /// the request that the canister gets.
-/// The headers of the canister's response depend on the path (see the cache tests).
+///
+/// The headers of the canister's response depend on the path (see the cache tests),
+/// and its responses to the `/numbered*` URLs carry their number in the body.
 #[derive(Debug, Default)]
 pub struct CanisterClient {
     /// URL & headers of each request
@@ -268,21 +269,23 @@ impl CanisterClient {
 impl ClientHttp<Full<Bytes>> for CanisterClient {
     async fn execute(&self, req: Request<Full<Bytes>>) -> Result<Response<AxumBody>, HttpError> {
         let body = req.into_body().collect().await.unwrap().to_bytes();
-        let envelope: Envelope = serde_cbor::from_slice(&body).unwrap();
+        let envelope: Envelope = serde_cbor_2::from_slice(&body).unwrap();
         let EnvelopeContent::Query { arg, .. } = envelope.content.into_owned() else {
             return Ok(generate_response(16));
         };
 
         let request = Decode!(&arg, HttpRequestArgs).unwrap();
-        self.requests
-            .lock()
-            .unwrap()
-            .push((request.url.clone(), request.headers.clone()));
+        let calls = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((request.url.clone(), request.headers.clone()));
+            requests.iter().filter(|x| x.0 == request.url).count()
+        };
 
         let headers = match request.url.as_str() {
             "/set-cookie" => vec![("set-cookie", "session=secret")],
             "/private" => vec![("cache-control", "private, max-age=60")],
             "/vary" => vec![("vary", "accept-language")],
+            "/vary-encoding" => vec![("vary", "Accept-Encoding")],
             "/public" => vec![("cache-control", "public, max-age=60")],
             "/public-no-store" => vec![("cache-control", "public, max-age=60, no-store")],
             "/max-age-no-store" => vec![("cache-control", "max-age=60, no-store")],
@@ -301,7 +304,11 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
                     .map(|(k, v)| (k.into(), v.into()))
                     .collect(),
             )
-            .with_body(b"hello".to_vec())
+            .with_body(if request.url.starts_with("/numbered") {
+                format!("response {calls}").into_bytes()
+            } else {
+                b"hello".to_vec()
+            })
             .build();
 
         let reply = QueryResponse::Replied {
@@ -313,7 +320,7 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
 
         Ok(Response::builder()
             .header(CONTENT_TYPE, "application/cbor")
-            .body(AxumBody::from(serde_cbor::to_vec(&reply).unwrap()))
+            .body(AxumBody::from(serde_cbor_2::to_vec(&reply).unwrap()))
             .unwrap())
     }
 }

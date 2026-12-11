@@ -43,7 +43,6 @@ use crate::{
         CanisterId, RequestCtx,
         error_cause::ErrorCause,
         ic::{BNRequestMetadata, BNResponseMetadata, IcResponseStatus},
-        middleware::cache,
     },
 };
 
@@ -259,7 +258,7 @@ pub async fn middleware(
     // Gather cache info
     let cache_status = response
         .extensions_mut()
-        .remove::<CacheStatus<cache::BypassReason>>()
+        .remove::<CacheStatus>()
         .unwrap_or_default();
 
     let cache_bypass_reason_str: &'static str = match &cache_status {
@@ -307,7 +306,7 @@ pub async fn middleware(
             .clone()
             .map_or_else(|| (String::new(), None), |x| (x.to_string(), x.details()));
 
-        let status_upstream = resp_meta.status.map(|x| x.as_u16()).unwrap_or_default();
+        let status_upstream = resp_meta.status.map_or_default(|x| x.as_u16());
         let upstream = req_meta
             .upstream
             .as_ref()
@@ -449,7 +448,7 @@ pub async fn middleware(
                 "msec": timestamp.unix_timestamp(),
                 "query_string": uri.query().unwrap_or_default(),
                 "request_length": request_size,
-                "request_uri": uri.path_and_query().map(|x| x.as_str()).unwrap_or_default(),
+                "request_uri": uri.path_and_query().map_or_default(|x| x.as_str()),
                 "retries": resp_meta.retries,
                 "remote_addr": remote_addr.serialize_or("unknown"),
                 "request_id": request_id,

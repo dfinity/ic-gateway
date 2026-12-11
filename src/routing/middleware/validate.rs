@@ -641,17 +641,12 @@ mod test {
 
         use ic_bn_lib::http::cache::CacheBuilder;
 
-        use crate::routing::middleware::cache::{self, UncacheableKeys};
+        use crate::routing::middleware::cache::{self, KeyExtractorCanister};
 
         let canister_a = principal!("s6hwe-laaaa-aaaab-qaeba-cai");
         let canister_b = principal!("rwlgt-iiaaa-aaaaa-aaaaa-cai");
 
-        let uncacheable = UncacheableKeys::default();
-        let cache = Arc::new(
-            CacheBuilder::new_with_bypasser(uncacheable.extractor(), uncacheable)
-                .build()
-                .unwrap(),
-        );
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorCanister).build().unwrap());
 
         // Upstream that returns the canister id it was asked for
         let fetches = Arc::new(AtomicUsize::new(0));

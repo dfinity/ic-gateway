@@ -706,8 +706,7 @@ impl ErrorData {
             let domain = self
                 .appeal_domain
                 .as_ref()
-                .map(|x| x.to_string())
-                .unwrap_or_default();
+                .map_or_default(|x| x.to_string());
 
             tpl = tpl.replace(
                 "{{APPEAL_SECTION}}",
@@ -718,7 +717,7 @@ impl ErrorData {
         }
 
         // Used by both the canister & appeal sections
-        let canister_id = self.canister_id.map(|x| x.to_string()).unwrap_or_default();
+        let canister_id = self.canister_id.map_or_default(|x| x.to_string());
         tpl.replace("{{CANISTER_ID}}", &canister_id)
     }
 }

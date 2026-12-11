@@ -65,10 +65,18 @@ mod test {
 
         // An empty file is valid, just empty
         let f = write_temp("");
-        assert!(load_principal_list(&f.path().to_path_buf()).unwrap().is_empty());
+        assert!(
+            load_principal_list(&f.path().to_path_buf())
+                .unwrap()
+                .is_empty()
+        );
 
         let f = write_temp("\n\n  \n");
-        assert!(load_principal_list(&f.path().to_path_buf()).unwrap().is_empty());
+        assert!(
+            load_principal_list(&f.path().to_path_buf())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -14,13 +14,9 @@ use std::{
 };
 
 use anyhow::anyhow;
-use candid::{Encode, Principal};
+use candid::{CandidType, Deserialize, Encode, Nat, Principal};
 use hex::encode;
 use http::StatusCode;
-use ic_certified_assets::types::{
-    BatchOperation, CommitBatchArguments, CreateAssetArguments, CreateBatchResponse,
-    CreateChunkArg, CreateChunkResponse, DeleteAssetArguments, SetAssetContentArguments,
-};
 use itertools::Itertools;
 use nix::{
     sys::signal::{self, Signal},
@@ -32,6 +28,7 @@ use pocket_ic::{
     nonblocking::{PocketIc, update_candid_as},
 };
 use reqwest::Response;
+use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 use tracing::info;
@@ -46,6 +43,91 @@ pub const DENYLISTED_CANISTER_ID: &str = "22b4i-4aaaa-aaaal-qlzxa-cai";
 
 pub const ROOT_KEY_FILE: &str = "root_key.der";
 pub const DENYLIST_FILE: &str = "denylist_seed.json";
+
+// The asset canister's Candid types for the calls that upload assets. They're copied from
+// `ic_certified_assets::types` (dfinity/sdk, src/canisters/frontend/ic-certified-assets, at
+// d65717bd6d0c172247c37dd23395c9fb13b2ba20), which these tests used to depend on, so that the
+// arguments are encoded exactly as before. Only the types the tests use are kept, but with all of
+// their variants and fields.
+
+type BatchId = Nat;
+type ChunkId = Nat;
+type AssetKey = String;
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct CreateAssetArguments {
+    key: AssetKey,
+    content_type: String,
+    max_age: Option<u64>,
+    headers: Option<HashMap<String, String>>,
+    enable_aliasing: Option<bool>,
+    allow_raw_access: Option<bool>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct SetAssetContentArguments {
+    key: AssetKey,
+    content_encoding: String,
+    chunk_ids: Vec<ChunkId>,
+    /// If set: appended as the final chunk.
+    last_chunk: Option<ByteBuf>,
+    sha256: Option<ByteBuf>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct UnsetAssetContentArguments {
+    key: AssetKey,
+    content_encoding: String,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct DeleteAssetArguments {
+    key: AssetKey,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct ClearArguments {}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct SetAssetPropertiesArguments {
+    key: AssetKey,
+    max_age: Option<Option<u64>>,
+    headers: Option<Option<HashMap<String, String>>>,
+    allow_raw_access: Option<Option<bool>>,
+    is_aliased: Option<Option<bool>>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+enum BatchOperation {
+    CreateAsset(CreateAssetArguments),
+    SetAssetContent(SetAssetContentArguments),
+    UnsetAssetContent(UnsetAssetContentArguments),
+    DeleteAsset(DeleteAssetArguments),
+    Clear(ClearArguments),
+    SetAssetProperties(SetAssetPropertiesArguments),
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct CommitBatchArguments {
+    batch_id: BatchId,
+    operations: Vec<BatchOperation>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct CreateBatchResponse {
+    batch_id: BatchId,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct CreateChunkArg {
+    batch_id: BatchId,
+    content: ByteBuf,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct CreateChunkResponse {
+    chunk_id: ChunkId,
+}
 
 pub fn init_logging() {
     tracing_subscriber::fmt()

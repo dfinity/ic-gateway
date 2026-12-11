@@ -250,7 +250,11 @@ mod test {
         );
 
         for auth in [None, Some("Bearer anything")] {
-            let resp = router.clone().oneshot(get("/log/warn", auth)).await.unwrap();
+            let resp = router
+                .clone()
+                .oneshot(get("/log/warn", auth))
+                .await
+                .unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "auth {auth:?}");
 
             let body = to_bytes(resp.into_body(), 1024).await.unwrap();
@@ -411,11 +415,7 @@ mod test {
     #[tokio::test]
     async fn test_health_handler() {
         let healthy = Arc::new(TestHealthy(AtomicBool::new(true)));
-        let router = router_with(
-            Some("deadbeef"),
-            healthy.clone(),
-            CancellationToken::new(),
-        );
+        let router = router_with(Some("deadbeef"), healthy.clone(), CancellationToken::new());
 
         let resp = router.clone().oneshot(get("/health", None)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
