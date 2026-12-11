@@ -20,6 +20,8 @@ use candid::Principal;
 use fqdn::FQDN;
 use http::{HeaderValue, StatusCode, method::Method};
 use http_body_util::Full;
+#[cfg(feature = "mcp")]
+use ic_bn_lib::ic_agent::Agent;
 use ic_bn_lib::{
     RequestType as RequestTypeApi,
     health::HealthManager,
@@ -34,7 +36,7 @@ use ic_bn_lib::{
         },
     },
     hval,
-    ic_agent::{Agent, agent::route_provider::RouteProvider},
+    ic_agent::agent::route_provider::RouteProvider,
     tasks::TaskManager,
     vector::client::Vector,
 };

@@ -18,16 +18,15 @@ use http::{
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use http_body_util::{BodyExt, Full};
+#[cfg(feature = "mcp")]
+use ic_bn_lib::ic_agent::Agent;
 use ic_bn_lib::{
     custom_domains::{CustomDomain, ProvidesCustomDomains},
     health::HealthManager,
     http::{
         Client, ClientHttp, Error as HttpError, middleware::waf::WafLayer, server::conn::ConnInfo,
     },
-    ic_agent::{
-        Agent,
-        agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
-    },
+    ic_agent::agent::{ReplyResponse, route_provider::RoundRobinRouteProvider},
     ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
     network::Addr,
     principal,

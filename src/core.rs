@@ -5,6 +5,8 @@ use std::{
 
 use anyhow::{Context, Error, anyhow};
 use axum::Router;
+#[cfg(feature = "smtp")]
+use ic_bn_lib::ic_agent::identity::Secp256k1Identity;
 use ic_bn_lib::{
     MAINNET_ROOT_SUBNET_ID,
     custom_domains::{self, ProvidesCustomDomains, base::cli::CustomDomainsCli},
@@ -20,7 +22,6 @@ use ic_bn_lib::{
         redirect_to_https,
         server::{ServerOptions, metrics::Metrics},
     },
-    ic_agent::identity::Secp256k1Identity,
     tasks::TaskManager,
     tls::{ProvidesCertificates, prepare_client_config, verify::NoopServerCertVerifier},
     vector::{self, VectorOptions, client::Vector},

@@ -290,11 +290,7 @@ fn is_definitive_canister_response(response: &Response) -> bool {
 
     // Could be transient
     let status = response.status();
-    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        return false;
-    }
-
-    true
+    !(status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS)
 }
 
 pub async fn middleware(

@@ -65,13 +65,7 @@ impl AgentHttpService {
             let mut ctx = x.borrow_mut();
             ctx.query_after_update |= query && ctx.update_called;
             ctx.update_called |= update;
-            ctx.hostname = Some(
-                request
-                    .uri()
-                    .authority()
-                    .map(|x| x.to_string())
-                    .unwrap_or_default(),
-            );
+            ctx.hostname = Some(request.uri().authority().map_or_default(|x| x.to_string()));
 
             for (k, v) in &ctx.headers_out {
                 request.headers_mut().insert(k, v.clone());

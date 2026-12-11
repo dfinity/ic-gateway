@@ -122,10 +122,12 @@ denylist = ["bench", "tokio_console"]
 [[bench]]
 name = "domain_lookup"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "router"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "vector"
@@ -134,6 +136,7 @@ harness = false
 [[bench]]
 name = "http_gateway"
 harness = false
+required-features = ["bench"]
 
 [[bin]]
 name = "create-acme-account"

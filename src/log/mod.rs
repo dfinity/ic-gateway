@@ -20,6 +20,10 @@ use tracing_subscriber::{
 
 use crate::cli::Log;
 
+// The console layer needs `--cfg tokio_unstable` too, without it the crate is unused
+#[cfg(all(feature = "tokio_console", not(tokio_unstable)))]
+use console_subscriber as _;
+
 // 1k is an average request log message which is a vast majority of log entries
 const LOG_ENTRY_SIZE: usize = 1024;
 const JOURNALD_PATH: &str = "/run/systemd/journal/socket";

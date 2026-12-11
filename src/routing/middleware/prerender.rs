@@ -145,15 +145,9 @@ impl PrerenderState {
         // It matches only if it's max 1 level deeper than a subdomain.
         // E.g. if the configured domain is `bar` then `foo.bar` will match,
         // while `baz.foo.bar` will not.
-        if !self
-            .domains
+        self.domains
             .iter()
             .any(|x| ctx.authority.depth() <= (x.depth() + 1) && ctx.authority.is_subdomain_of(x))
-        {
-            return false;
-        }
-
-        true
     }
 
     /// Encodes the URI to be usable as a query parameter and attaches it to the render URI

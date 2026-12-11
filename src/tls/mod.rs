@@ -156,6 +156,7 @@ async fn setup_acme(
 }
 
 /// Prepares the stuff needed for serving TLS
+#[cfg_attr(not(feature = "acme"), allow(clippy::unused_async))]
 pub async fn setup(
     cli: &Cli,
     tasks: &mut TaskManager,
