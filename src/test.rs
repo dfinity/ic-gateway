@@ -224,7 +224,9 @@ struct HttpRequestArgs {
 
 /// Fake IC that records the `http_request` queries and answers them, e.g. to inspect
 /// the request that the canister gets.
-/// The headers of the canister's response depend on the path (see the cache tests).
+///
+/// The headers of the canister's response depend on the path (see the cache tests),
+/// and its responses to the `/numbered*` URLs carry their number in the body.
 #[derive(Debug, Default)]
 pub struct CanisterClient {
     /// URL & headers of each request
@@ -273,10 +275,11 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
         };
 
         let request = Decode!(&arg, HttpRequestArgs).unwrap();
-        self.requests
-            .lock()
-            .unwrap()
-            .push((request.url.clone(), request.headers.clone()));
+        let calls = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((request.url.clone(), request.headers.clone()));
+            requests.iter().filter(|x| x.0 == request.url).count()
+        };
 
         let headers = match request.url.as_str() {
             "/set-cookie" => vec![("set-cookie", "session=secret")],
@@ -301,7 +304,11 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
                     .map(|(k, v)| (k.into(), v.into()))
                     .collect(),
             )
-            .with_body(b"hello".to_vec())
+            .with_body(if request.url.starts_with("/numbered") {
+                format!("response {calls}").into_bytes()
+            } else {
+                b"hello".to_vec()
+            })
             .build();
 
         let reply = QueryResponse::Replied {

@@ -173,8 +173,8 @@ mod test {
     use http::{
         HeaderMap, HeaderValue,
         header::{
-            ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, FORWARDED, HOST,
-            IF_RANGE, PROXY_AUTHORIZATION, RANGE, SET_COOKIE, VARY,
+            ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, ETAG, FORWARDED,
+            HOST, IF_RANGE, PROXY_AUTHORIZATION, RANGE, SET_COOKIE, VARY,
         },
     };
     use http_body_util::BodyExt;
@@ -324,6 +324,25 @@ mod test {
             assert_eq!(client.calls(path), 1 + 2 * names.len(), "{path}");
         }
 
+        // Nor are their responses stored: an anonymous request that follows one to a fresh URL
+        // gets its own response from the canister, which is then shared with the next one
+        for name in &names {
+            let path = format!("/numbered?{name}");
+            for (headers, body) in [
+                (vec![(name.clone(), "foo")], "response 1"),
+                (vec![], "response 2"),
+                (vec![], "response 2"),
+            ] {
+                let resp = get(&mut router, &url(&path), &headers).await;
+                assert_eq!(
+                    to_bytes(resp.into_body(), 100).await.unwrap(),
+                    body,
+                    "{name}"
+                );
+            }
+            assert_eq!(client.calls(&path), 2, "{name}");
+        }
+
         // Responses that set cookies, are private or not to be stored, or vary on request headers
         // outside of the key are never stored. Neither are the ones with a zero `max-age`,
         // however it's spelled.
@@ -378,10 +397,10 @@ mod test {
     }
 
     /// Router with the cache & the policy middleware in front of a handler
-    /// that gives the response that `response` makes
+    /// that gives the response that `response` makes from the request headers
     fn cache_router(
         obey_cache_control: bool,
-        response: impl Fn() -> Response + Clone + Send + Sync + 'static,
+        response: impl Fn(&HeaderMap) -> Response + Clone + Send + Sync + 'static,
     ) -> Router {
         let cache = Arc::new(
             CacheBuilder::new(KeyExtractorCanister)
@@ -391,9 +410,9 @@ mod test {
         );
 
         Router::new()
-            .fallback(move || {
+            .fallback(move |headers: HeaderMap| {
                 let response = response.clone();
-                async move { response() }
+                async move { response(&headers) }
             })
             .layer(from_fn(cache_policy_middleware))
             .layer(from_fn_with_state(cache, middleware))
@@ -460,7 +479,7 @@ mod test {
                 for h in cases {
                     let hdrs = h.clone();
                     let mut router =
-                        cache_router(obey, move || (hdrs.clone(), "hello").into_response());
+                        cache_router(obey, move |_| (hdrs.clone(), "hello").into_response());
 
                     let (status, _) = call(&mut router, &[]).await;
                     assert_eq!(
@@ -474,28 +493,81 @@ mod test {
     }
 
     /// The key covers `Range` & `If-Range`, so the partial responses are stored under the key
-    /// of their range and the requests with `If-Range` don't bypass the cache
+    /// of their range, the requests with `If-Range` don't bypass the cache, and each request
+    /// gets the response stored for its own range & validator
     #[tokio::test]
     async fn test_partial_responses_are_cached() {
-        let mut router = cache_router(true, || {
-            (
-                StatusCode::PARTIAL_CONTENT,
-                [(CONTENT_RANGE, "bytes 0-4/10")],
-                "hello",
-            )
-                .into_response()
+        const CONTENT: &str = "0123456789";
+
+        // Serves the range that the request asks for, or all of the content
+        // if there's none or `If-Range` doesn't match the current ETag
+        let mut router = cache_router(true, |headers| {
+            let range = headers
+                .get(RANGE)
+                .and_then(|x| x.to_str().ok()?.strip_prefix("bytes="))
+                .and_then(|x| x.split_once('-'))
+                .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+            let fresh = headers.get(IF_RANGE).is_none_or(|x| x == "\"v1\"");
+
+            match range {
+                Some((start, end)) if fresh => (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        (ETAG, "\"v1\"".to_string()),
+                        (
+                            CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", CONTENT.len()),
+                        ),
+                    ],
+                    &CONTENT[start..=end],
+                )
+                    .into_response(),
+                _ => ([(ETAG, "\"v1\"")], CONTENT).into_response(),
+            }
         });
 
-        for headers in [
-            vec![(RANGE, "bytes=0-4")],
-            vec![(RANGE, "bytes=0-4"), (IF_RANGE, "\"foo\"")],
-        ] {
-            let (status, resp) = call(&mut router, &headers).await;
-            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-            assert!(matches!(status, CacheStatus::Miss(_)), "{headers:?}");
+        let full = (StatusCode::OK, None, CONTENT);
+        let cases: [(&[(HeaderName, &str)], _); 6] = [
+            (&[], full),
+            (
+                &[(RANGE, "bytes=0-4")],
+                (StatusCode::PARTIAL_CONTENT, Some("bytes 0-4/10"), "01234"),
+            ),
+            (
+                &[(RANGE, "bytes=5-9")],
+                (StatusCode::PARTIAL_CONTENT, Some("bytes 5-9/10"), "56789"),
+            ),
+            (
+                &[(RANGE, "bytes=5-9"), (IF_RANGE, "\"v1\"")],
+                (StatusCode::PARTIAL_CONTENT, Some("bytes 5-9/10"), "56789"),
+            ),
+            (&[(RANGE, "bytes=5-9"), (IF_RANGE, "\"v0\"")], full),
+            (&[(IF_RANGE, "\"v1\"")], full),
+        ];
 
-            let (status, _) = call(&mut router, &headers).await;
-            assert!(matches!(status, CacheStatus::Hit(_)), "{headers:?}");
+        // Each of them misses first, and then hits with the same response
+        for round in 0..2 {
+            for (headers, (status, range, body)) in &cases {
+                let (cache_status, resp) = call(&mut router, headers).await;
+                assert_eq!(
+                    matches!(cache_status, CacheStatus::Hit(_)),
+                    round == 1,
+                    "{headers:?}: {cache_status:?}"
+                );
+                assert_eq!(resp.status(), *status, "{headers:?}");
+                assert_eq!(
+                    resp.headers()
+                        .get(CONTENT_RANGE)
+                        .map(|x| x.to_str().unwrap()),
+                    *range,
+                    "{headers:?}"
+                );
+                assert_eq!(
+                    to_bytes(resp.into_body(), 100).await.unwrap(),
+                    *body,
+                    "{headers:?}"
+                );
+            }
         }
     }
 
@@ -503,7 +575,7 @@ mod test {
     #[tokio::test]
     async fn test_verification_v1_responses_arent_cached() {
         for (version, cached) in [(Some(1), false), (Some(2), true), (None, true)] {
-            let mut router = cache_router(true, move || {
+            let mut router = cache_router(true, move |_| {
                 let mut resp = "hello".into_response();
                 resp.extensions_mut().insert(IcResponseStatus {
                     streaming: false,
