@@ -759,4 +759,100 @@ mod test {
             None
         );
     }
+
+    // The duration flags are parsed by `ic_bn_lib::parse_duration`, a port of
+    // `humantime::parse_duration`. The expected values below are what humantime 2.4.0 returns.
+
+    #[test]
+    fn test_duration_defaults() {
+        let cli = Cli::parse_from(["ic-gateway"]);
+        let secs = Duration::from_secs;
+
+        assert_eq!(cli.ic.ic_discovery_idle_interval, secs(5));
+        assert_eq!(cli.ic.ic_discovery_health_check_interval, secs(1));
+        assert_eq!(cli.ic.ic_discovery_health_check_timeout, secs(3));
+        assert_eq!(cli.ic.ic_discovery_node_fetch_interval, secs(300));
+        assert_eq!(cli.ic.ic_discovery_node_fetch_timeout, secs(30));
+        assert_eq!(cli.ic.ic_request_retry_interval, Duration::from_millis(25));
+        assert_eq!(cli.ic.ic_request_body_timeout, secs(30));
+        assert_eq!(cli.ic.ic_routing_table_poll_interval, secs(60));
+        assert_eq!(cli.cert.cert_provider_poll_interval, secs(5));
+        assert_eq!(cli.domain.domain_custom_provider_poll_interval, secs(30));
+        assert_eq!(cli.domain.domain_custom_provider_timeout, secs(30));
+        assert_eq!(cli.policy.policy_denylist_poll_interval, secs(60));
+        #[cfg(feature = "acme")]
+        assert_eq!(cli.acme.acme_renew_before, secs(30 * 86400));
+        assert_eq!(cli.cache.cache_ttl, secs(10));
+        assert_eq!(cli.cache.cache_max_ttl, secs(86400));
+        assert_eq!(cli.cache.cache_lock_timeout, secs(5));
+        assert_eq!(cli.cache.cache_body_timeout, secs(60));
+        assert_eq!(cli.cors.cors_max_age, secs(7200));
+        assert_eq!(cli.cors.cors_invalid_canisters_ttl, secs(86400));
+        assert_eq!(cli.prerender.prerender_timeout, secs(60));
+    }
+
+    #[test]
+    fn test_duration_syntax() {
+        let parse = |v: &str| {
+            Cli::try_parse_from(["ic-gateway".into(), format!("--cache-ttl={v}")])
+                .map(|x| x.cache.cache_ttl)
+                .map_err(|e| e.to_string())
+        };
+
+        for (input, expected) in [
+            ("0", Duration::ZERO),
+            ("1h 30min", Duration::from_mins(90)),
+            ("1h  30m", Duration::from_mins(90)),
+            ("2h30m", Duration::from_mins(150)),
+            ("1.5h", Duration::from_mins(90)),
+            ("2days", Duration::from_hours(48)),
+            ("3 days", Duration::from_hours(72)),
+            ("1w", Duration::from_hours(168)),
+            ("1M", Duration::from_secs(2_630_016)),
+            ("1y", Duration::from_hours(8766)),
+            ("10sec", Duration::from_secs(10)),
+            ("15minutes", Duration::from_mins(15)),
+            ("1hour", Duration::from_hours(1)),
+            ("100ms 5us 3ns", Duration::from_nanos(100_005_003)),
+            ("1\u{b5}s", Duration::from_micros(1)),
+            (
+                "18446744073709551615s",
+                Duration::from_secs(18_446_744_073_709_551_615),
+            ),
+        ] {
+            assert_eq!(parse(input), Ok(expected), "input {input:?}");
+        }
+
+        for (input, error) in [
+            ("", "value was empty"),
+            ("x", "expected number at 0"),
+            ("-1s", "expected number at 0"),
+            ("5", "time unit needed, for example 5sec or 5ms"),
+            (
+                "5x",
+                "unknown time unit \"x\", supported units: ns, us/\u{b5}s, ms, sec, min, hours, \
+                 days, weeks, months, years (and few variations)",
+            ),
+            ("1h,30m", "invalid character at 2"),
+            (
+                "18446744073709551616s",
+                "number is too large or cannot be represented without a lack of precision \
+                 (values below 1ns are not supported)",
+            ),
+            // humantime 2.4.0 panics here, the port returns an error
+            (
+                "18446744073709551615s 1000000000ns",
+                "number is too large or cannot be represented without a lack of precision \
+                 (values below 1ns are not supported)",
+            ),
+        ] {
+            let err = parse(input).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "invalid value '{input}' for '--cache-ttl <CACHE_TTL>': {error}\n"
+                )),
+                "input {input:?}: {err}"
+            );
+        }
+    }
 }
