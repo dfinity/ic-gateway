@@ -23,6 +23,7 @@ use http::{
 };
 use http_body::Body as _;
 use ic_bn_lib::{
+    geoip::CountryCode,
     hname,
     http::headers::{X_IC_CANISTER_ID, X_REQUEST_ID, X_REQUESTED_WITH},
 };
@@ -30,7 +31,9 @@ use itertools::Itertools;
 use moka::sync::{Cache, CacheBuilder};
 use tower_http::cors::{Any, CorsLayer, preflight_request_headers};
 
-use crate::routing::{CanisterId, ErrorCause, RequestCtx, ic::IcResponseStatus};
+use crate::routing::{
+    CanisterId, ErrorCause, RequestCtx, ic::IcResponseStatus, middleware::validate::authority_port,
+};
 
 pub const X_OC_JWT: HeaderName = hname!("x-oc-jwt");
 pub const X_OC_API_KEY: HeaderName = hname!("x-oc-api-key");
@@ -149,8 +152,11 @@ impl CorsStateHttp {
     /// The verdict is scoped to everything about the preflight that the canister sees: the authority
     /// that picked it, the path & query and all the headers that are forwarded to it (including
     /// e.g. `Origin`, `Access-Control-Request-*`, `Host`, `Authorization` and `X-Real-IP`, which
-    /// is set by the gateway). It is also scoped to the verification mode, so that a verdict based
-    /// on an unverified response doesn't apply to the verified ones.
+    /// is set by the gateway). That includes what the handler derives from the request for the
+    /// canister: the port that it adds to the authority in `Host` (which might come from the URI
+    /// alone, e.g. the HTTP/2 `:authority`) and the client's country in `X-Country-Code`.
+    /// It is also scoped to the verification mode, so that a verdict based on an unverified
+    /// response doesn't apply to the verified ones.
     /// So the verdict is reused only for identical preflights, which the canister would answer
     /// the same way anyway. Otherwise a client could get a preflight rejected by the canister
     /// (e.g. with an origin, method, query or credentials that it doesn't allow) and make the
@@ -186,10 +192,17 @@ impl CorsStateHttp {
             .get::<Arc<RequestCtx>>()
             .map(|x| (&x.authority, x.verify));
 
+        // What the handler sends to the canister besides the headers above:
+        // the port of the authority, with which it rewrites `Host`, and the client's country
+        let port = authority_port(request.uri(), request.headers());
+        let country = request.extensions().get::<CountryCode>();
+
         Some((
             canister_id,
             self.hasher.hash_one((
                 ctx,
+                port,
+                country,
                 request.uri().path_and_query().map(PathAndQuery::as_str),
                 headers,
             )),
@@ -720,6 +733,26 @@ mod test {
         other.push(key(req).unwrap());
 
         other.push(key(options_request(canister_id, "/api?foo=bar")).unwrap());
+
+        // The port that the canister gets in `Host`, also when it comes from the URI alone
+        // (HTTP/2 `:authority` or an absolute-form request)
+        for uri in ["http://foo.example:8443/api", "http://foo.example:1234/api"] {
+            let mut req = options_request(canister_id, "/api");
+            *req.uri_mut() = uri.parse().unwrap();
+            other.push(key(req).unwrap());
+        }
+        // ...but not without one
+        let mut req = options_request(canister_id, "/api");
+        *req.uri_mut() = "http://foo.example/api".parse().unwrap();
+        assert_eq!(key(req), Some(base));
+
+        // The client's country that the canister gets in `X-Country-Code`
+        for country in ["CH", "US"] {
+            let mut req = options_request(canister_id, "/api");
+            req.extensions_mut()
+                .insert(CountryCode(country.try_into().unwrap()));
+            other.push(key(req).unwrap());
+        }
 
         // Any other forwarded header
         for (name, value) in [
