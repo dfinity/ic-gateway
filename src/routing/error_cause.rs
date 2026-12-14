@@ -1158,8 +1158,7 @@ mod test {
         assert!(!html.contains(APPEAL_FORM_URL));
     }
 
-    /// The appeal form gets the domain & canister id from the request context, so that
-    /// appeals coming through a custom domain can be attributed to a canister.
+    /// The appeal form's frame URL carries the context in URL-encoded parameters
     #[test]
     fn test_appeal_form_url() {
         // Values are URL-encoded, so they can't add parameters or leave the attribute
@@ -1206,6 +1205,8 @@ mod test {
         assert!(csp.contains("frame-src https://forms.kebabstack.com;"));
     }
 
+    /// The appeal form gets the domain & canister id from the request context, so that
+    /// appeals coming through a custom domain can be attributed to a canister.
     #[tokio::test]
     async fn test_appeal_section_context() {
         let canister_id = ic_bn_lib::principal!("s6hwe-laaaa-aaaab-qaeba-cai");
