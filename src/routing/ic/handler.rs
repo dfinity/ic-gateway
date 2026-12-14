@@ -9,7 +9,8 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{
-        ALT_SVC, FORWARDED, HOST, LINK, LOCATION, PROXY_AUTHENTICATE, SET_COOKIE, WWW_AUTHENTICATE,
+        ALT_SVC, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, FORWARDED, HOST,
+        LINK, LOCATION, PROXY_AUTHENTICATE, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -45,7 +46,7 @@ pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 /// could add these to a genuine body on the dapp's origin. They're removed from the responses
 /// verified with v1, see `strip_v1_unsafe_headers()`.
 /// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
-const V1_UNSAFE_HEADERS: [HeaderName; 14] = [
+const V1_UNSAFE_HEADERS: [HeaderName; 15] = [
     // Set cookies on the dapp's origin
     SET_COOKIE,
     hname!("set-cookie2"),
@@ -67,7 +68,62 @@ const V1_UNSAFE_HEADERS: [HeaderName; 14] = [
     hname!("nel"),
     hname!("report-to"),
     hname!("reporting-endpoints"),
+    // Only reports, so it does nothing but send the page's URLs elsewhere
+    CONTENT_SECURITY_POLICY_REPORT_ONLY,
 ];
+
+/// Directives of `Content-Security-Policy` that send reports elsewhere:
+/// `report-uri` to the URL it gives, `report-to` to an endpoint the response defines
+const CSP_REPORT_DIRECTIVES: [&str; 2] = ["report-uri", "report-to"];
+
+/// Whether the CSP directive is one of [`CSP_REPORT_DIRECTIVES`]
+fn is_csp_report_directive(directive: &str) -> bool {
+    let name = directive
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or_default();
+    CSP_REPORT_DIRECTIVES
+        .iter()
+        .any(|x| name.eq_ignore_ascii_case(x))
+}
+
+/// Removes the reporting directives (see [`CSP_REPORT_DIRECTIVES`]) from the
+/// `Content-Security-Policy` headers of a response that was verified with v1.
+/// The rest of the policy only restricts what the page can do, so it's kept, but its reports
+/// would send the page's URLs to wherever the uncertified header points.
+/// A value that isn't valid text, or that has nothing left, is removed.
+fn strip_csp_report_directives(headers: &mut HeaderMap) {
+    let values = headers
+        .get_all(CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|v| {
+            // A header value can have several policies, separated by commas
+            let policies = v
+                .to_str()
+                .ok()?
+                .split(',')
+                .map(|policy| {
+                    policy
+                        .split(';')
+                        .filter(|x| !x.trim().is_empty() && !is_csp_report_directive(x))
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|policy| !policy.is_empty())
+                .collect::<Vec<_>>();
+
+            (!policies.is_empty())
+                .then(|| HeaderValue::from_str(&policies.join(", ")).ok())
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+
+    headers.remove(CONTENT_SECURITY_POLICY);
+    for v in values {
+        headers.append(CONTENT_SECURITY_POLICY, v);
+    }
+}
 
 /// Whether a response was verified with v1, which doesn't certify the status code or headers
 fn verified_with_v1(status: &IcResponseStatus) -> bool {
@@ -78,11 +134,13 @@ fn verified_with_v1(status: &IcResponseStatus) -> bool {
 }
 
 /// Removes the headers with side effects in the browser (see [`V1_UNSAFE_HEADERS`])
-/// from a response that was verified with v1
+/// and the CSP reporting directives from a response that was verified with v1
 fn strip_v1_unsafe_headers(headers: &mut HeaderMap) {
     for name in &V1_UNSAFE_HEADERS {
         headers.remove(name);
     }
+
+    strip_csp_report_directives(headers);
 }
 
 /// Whether a response is a partial one verified with v1.
@@ -573,6 +631,10 @@ mod test {
             ("service-worker-allowed", "/"),
             ("alt-svc", "h3=\"evil.example:443\""),
             ("report-to", "{}"),
+            (
+                "content-security-policy-report-only",
+                "script-src 'none'; report-uri https://evil.example",
+            ),
             // Kept
             ("content-type", "text/html"),
             ("content-security-policy", "default-src 'self'"),
@@ -594,6 +656,52 @@ mod test {
                 "content-type",
                 "x-frame-options"
             ]
+        );
+    }
+
+    /// The CSP is kept without its reporting directives
+    #[test]
+    fn test_strip_csp_report_directives() {
+        let csp = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for v in values {
+                headers.append(CONTENT_SECURITY_POLICY, HeaderValue::from_static(v));
+            }
+
+            strip_v1_unsafe_headers(&mut headers);
+            headers
+                .get_all(CONTENT_SECURITY_POLICY)
+                .iter()
+                .map(|x| x.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            csp(&["default-src 'self'; script-src 'none'"]),
+            vec!["default-src 'self'; script-src 'none'"]
+        );
+        assert_eq!(
+            csp(&[
+                "default-src 'self'; REPORT-URI https://evil.example ; report-to evil; img-src *"
+            ]),
+            vec!["default-src 'self'; img-src *"]
+        );
+        // Several policies in a value and several values
+        assert_eq!(
+            csp(&[
+                "default-src 'self'; report-uri /a, frame-ancestors 'none';report-to b",
+                "report-uri https://evil.example",
+                "script-src 'self'",
+            ]),
+            vec![
+                "default-src 'self', frame-ancestors 'none'",
+                "script-src 'self'"
+            ]
+        );
+        // Directive names that only start like the reporting ones are kept
+        assert_eq!(
+            csp(&["report-uris x; report-tox y"]),
+            vec!["report-uris x; report-tox y"]
         );
     }
 
