@@ -10,7 +10,8 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{
         ALT_SVC, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED,
-        HOST, LINK, LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
+        HOST, LAST_MODIFIED, LINK, LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE,
+        WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -42,11 +43,12 @@ use crate::routing::{
 pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
 /// Response headers that make the browser do more than render the body.
-/// v1 certifies only the body, so whoever answers the query (an API boundary node or a replica)
-/// could add these to a genuine body on the dapp's origin. They're removed from the responses
-/// verified with v1, see `strip_v1_unsafe_headers()`.
+/// v1 certifies only the body, and an unverified response nothing at all, so whoever answers
+/// the query (an API boundary node or a replica) could add these to the response on the dapp's
+/// origin. They're removed from the responses whose headers aren't certified,
+/// see `strip_unsafe_headers()`.
 /// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
-const V1_UNSAFE_HEADERS: [HeaderName; 16] = [
+const UNSAFE_HEADERS: [HeaderName; 17] = [
     // Set cookies on the dapp's origin
     SET_COOKIE,
     hname!("set-cookie2"),
@@ -71,8 +73,10 @@ const V1_UNSAFE_HEADERS: [HeaderName; 16] = [
     // Only reports, so it does nothing but send the page's URLs elsewhere
     CONTENT_SECURITY_POLICY_REPORT_ONLY,
     // Keep the response in the browser's cache after the canister has changed it
-    // (the library drops `Cache-Control` for the same reason)
+    // (the library drops `Cache-Control` for the same reason), also with the freshness
+    // that the browser derives from the age of the last modification
     EXPIRES,
+    LAST_MODIFIED,
 ];
 
 /// `Referrer-Policy` values that send the page's full URL to other origins
@@ -158,13 +162,15 @@ fn verified_with_v1(status: &IcResponseStatus) -> bool {
         .is_some_and(|v| v < 2)
 }
 
-/// Removes the headers with side effects in the browser (see [`V1_UNSAFE_HEADERS`]),
-/// the CSP reporting directives and a leaky referrer policy from a response that was verified
-/// with v1. The headers that can't be removed or sanitized without breaking the dapp
-/// (e.g. `Content-Type`) stay uncertified: only `--ic-min-response-verification-version 2`
-/// protects them.
-fn strip_v1_unsafe_headers(headers: &mut HeaderMap) {
-    for name in &V1_UNSAFE_HEADERS {
+/// Removes the headers with side effects in the browser (see [`UNSAFE_HEADERS`]),
+/// the CSP reporting directives and a leaky referrer policy from a response whose headers
+/// aren't certified: one verified with v1 or an unverified query response.
+/// The headers that can't be removed or sanitized without breaking the dapp
+/// (e.g. `Content-Type`) stay uncertified. Only rejecting such responses protects them:
+/// `--ic-min-response-verification-version 2` for v1, `--ic-reject-unverified-responses`
+/// for the unverified ones.
+fn strip_unsafe_headers(headers: &mut HeaderMap) {
+    for name in &UNSAFE_HEADERS {
         headers.remove(name);
     }
 
@@ -415,12 +421,18 @@ pub async fn handler(
                 // On certified domains, don't let the uncertified headers of a v1 response
                 // have side effects in the browser
                 if verify && verified_with_v1(&ic_status) {
-                    strip_v1_unsafe_headers(response.headers_mut());
+                    strip_unsafe_headers(response.headers_mut());
                 }
                 response
             }
             Verdict::ServeUnverified => {
                 let mut response = resp.canister_response.into_response();
+                // Nothing certifies the headers of a query response that wasn't verified.
+                // Those of an update call reply are certified, even if a part of its body
+                // was fetched with unverified queries afterwards.
+                if !ic_status.metadata.upgraded_to_update_call {
+                    strip_unsafe_headers(response.headers_mut());
+                }
                 // Keeps it out of the cache, so that a forged body isn't replayed to others
                 response.extensions_mut().insert(UnverifiedResponse);
                 response
@@ -648,7 +660,7 @@ mod test {
     }
 
     #[test]
-    fn test_strip_v1_unsafe_headers() {
+    fn test_strip_unsafe_headers() {
         let mut headers = HeaderMap::new();
         for (k, v) in [
             ("set-cookie", "session=evil"),
@@ -665,6 +677,7 @@ mod test {
                 "script-src 'none'; report-uri https://evil.example",
             ),
             ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
+            ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
             ("referrer-policy", "no-referrer, unsafe-url"),
             // Kept
             ("content-type", "text/html"),
@@ -675,7 +688,7 @@ mod test {
             headers.append(HeaderName::from_static(k), HeaderValue::from_static(v));
         }
 
-        strip_v1_unsafe_headers(&mut headers);
+        strip_unsafe_headers(&mut headers);
 
         let mut left = headers.keys().map(HeaderName::as_str).collect::<Vec<_>>();
         left.sort_unstable();
@@ -699,7 +712,7 @@ mod test {
                 headers.append(REFERRER_POLICY, HeaderValue::from_static(v));
             }
 
-            strip_v1_unsafe_headers(&mut headers);
+            strip_unsafe_headers(&mut headers);
             headers
                 .get_all(REFERRER_POLICY)
                 .iter()
@@ -733,7 +746,7 @@ mod test {
                 headers.append(CONTENT_SECURITY_POLICY, HeaderValue::from_static(v));
             }
 
-            strip_v1_unsafe_headers(&mut headers);
+            strip_unsafe_headers(&mut headers);
             headers
                 .get_all(CONTENT_SECURITY_POLICY)
                 .iter()
@@ -833,7 +846,10 @@ mod test {
             let reply = match method_name.as_str() {
                 "http_request" => Encode!(&StreamingHttpResponse {
                     status_code: 200,
-                    headers: vec![],
+                    headers: vec![
+                        ("Content-Type".into(), "text/plain".into()),
+                        ("Set-Cookie".into(), "session=evil".into()),
+                    ],
                     body: chunk(0),
                     streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
                         callback: StreamingCallback::new(
@@ -883,6 +899,12 @@ mod test {
         for _ in 0..2 {
             let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
             assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
+            // Nothing certifies its headers, so the ones with side effects are removed
+            assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
+            assert_eq!(
+                resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+                "text/plain"
+            );
             assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
         }
 

@@ -263,7 +263,9 @@ pub struct Ic {
     /// without the headers that have side effects in the browser (e.g. `Set-Cookie`, `Refresh`).
     /// The others, `Content-Type` included, are still uncertified then: e.g. a text file holding
     /// HTML could be served as `text/html`. Only 2 rules that out, at the cost of rejecting the
-    /// canisters that certify their responses with v1 only.
+    /// canisters that certify their responses with v1 only. The responses that weren't verified
+    /// at all (e.g. legacy callback streaming) are a separate case: they're served the same way
+    /// unless `--ic-reject-unverified-responses` is set too.
     /// Has no effect with `--ic-unsafe-disable-response-verification`.
     #[clap(env, long, default_value = "1", value_parser = RangedU64ValueParser::<u16>::new().range(1..=2))]
     pub ic_min_response_verification_version: u16,
@@ -273,6 +275,9 @@ pub struct Ic {
     /// without a limit it could hold the gateway's resources for as long as the Agent polls
     /// for its result. Past it the request fails with a `backend_timeout` error.
     /// It also limits how long the Agent polls for the result of such update calls.
+    /// It covers getting the response (its head), not streaming its body afterwards: that's paced
+    /// by the client, and each chunk that it takes to fetch is bounded by the HTTP client's
+    /// timeouts (`--http-client-timeout`), so large assets can take longer to download.
     #[clap(env, long, default_value = "60s", value_parser = parse_duration)]
     pub ic_request_timeout: Duration,
 
