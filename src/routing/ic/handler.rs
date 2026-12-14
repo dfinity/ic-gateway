@@ -274,11 +274,22 @@ pub async fn handler(
 
 #[cfg(test)]
 mod test {
-    use ic_bn_lib::http::headers::X_REAL_IP;
+    use async_trait::async_trait;
+    use axum::body::{Body, to_bytes};
+    use candid::{CandidType, Decode, Deserialize, Encode, define_function};
+    use http_body_util::{BodyExt, Full};
+    use ic_bn_lib::{
+        http::{ClientHttp, headers::X_IC_ERROR_CAUSE, headers::X_REAL_IP},
+        ic_agent::agent::ReplyResponse,
+        ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
+    };
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
 
     use super::*;
-    use crate::test::{get, setup_test_router_with_canister};
+    use crate::test::{
+        generate_response, get, request, setup_test_router_with_canister,
+        setup_test_router_with_verification,
+    };
 
     fn status(streaming: bool, upgraded: bool, version: Option<u16>) -> IcResponseStatus {
         IcResponseStatus {
@@ -460,6 +471,133 @@ mod test {
                 "{case}: no verification, strict"
             );
         }
+    }
+
+    /// Number of chunks in the body of [`CallbackStreamingCanister`]: more than the HTTP gateway
+    /// library fetches with callbacks before it gives up verifying the body (4 after the first one)
+    const STREAMED_CHUNKS: u64 = 6;
+
+    // The canister's legacy streaming types, as in `ic_utils::interfaces::http_request`.
+    // The library accepts any type of token & callback.
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingToken {
+        index: u64,
+    }
+
+    define_function!(StreamingCallback : () -> ());
+
+    #[derive(CandidType, Deserialize)]
+    struct CallbackStrategy {
+        callback: StreamingCallback,
+        token: StreamingToken,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    enum StreamingStrategy {
+        Callback(CallbackStrategy),
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingHttpResponse {
+        status_code: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        streaming_strategy: Option<StreamingStrategy>,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingCallbackHttpResponse {
+        body: Vec<u8>,
+        token: Option<StreamingToken>,
+    }
+
+    /// Fake IC whose canister answers `http_request` with a body of [`STREAMED_CHUNKS`] chunks
+    /// streamed with the legacy callback strategy, which the library serves unverified.
+    #[derive(Debug)]
+    struct CallbackStreamingCanister;
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for CallbackStreamingCanister {
+        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let envelope: Envelope = serde_cbor_2::from_slice(&body).unwrap();
+            let EnvelopeContent::Query {
+                canister_id,
+                method_name,
+                arg,
+                ..
+            } = envelope.content.into_owned()
+            else {
+                return Ok(generate_response(16));
+            };
+
+            let chunk = |index| format!("chunk{index}").into_bytes();
+            let reply = match method_name.as_str() {
+                "http_request" => Encode!(&StreamingHttpResponse {
+                    status_code: 200,
+                    headers: vec![],
+                    body: chunk(0),
+                    streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                        callback: StreamingCallback::new(
+                            canister_id,
+                            "http_request_streaming_callback".into(),
+                        ),
+                        token: StreamingToken { index: 1 },
+                    })),
+                }),
+                "http_request_streaming_callback" => {
+                    let token = Decode!(&arg, StreamingToken).unwrap();
+                    Encode!(&StreamingCallbackHttpResponse {
+                        body: chunk(token.index),
+                        token: (token.index + 1 < STREAMED_CHUNKS).then(|| StreamingToken {
+                            index: token.index + 1,
+                        }),
+                    })
+                }
+                x => panic!("unexpected method {x}"),
+            }
+            .unwrap();
+
+            let reply = QueryResponse::Replied {
+                reply: ReplyResponse { arg: reply },
+                signatures: vec![],
+            };
+
+            Ok(Response::builder()
+                .header(http::header::CONTENT_TYPE, "application/cbor")
+                .body(Body::from(serde_cbor_2::to_vec(&reply).unwrap()))
+                .unwrap())
+        }
+    }
+
+    /// A body that the library didn't verify on a domain that requires verification is served
+    /// marked with [`UnverifiedResponse`] (which keeps it out of the cache) by default,
+    /// and rejected with `--ic-reject-unverified-responses`.
+    #[tokio::test]
+    async fn test_router_unverified_response() {
+        let canister = Arc::new(CallbackStreamingCanister);
+        let body = (0..STREAMED_CHUNKS)
+            .map(|x| format!("chunk{x}"))
+            .collect::<Vec<_>>()
+            .concat();
+
+        let (mut router, host) = setup_test_router_with_verification(canister.clone(), &[]).await;
+        for _ in 0..2 {
+            let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
+            assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
+            assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
+        }
+
+        let (mut router, host) =
+            setup_test_router_with_verification(canister, &["--ic-reject-unverified-responses"])
+                .await;
+        let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+            "backend_response_verification"
+        );
     }
 
     /// The canister gets the client's country from the gateway's GeoIP lookup in `X-Country-Code`,

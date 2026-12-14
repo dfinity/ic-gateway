@@ -134,6 +134,18 @@ pub async fn setup_test_router_with_waf(
     extra_args: &[&str],
     waf_layer: Option<WafLayer>,
 ) -> (Router, Vec<String>) {
+    setup_test_router_inner(tasks, http_client_hyper, extra_args, waf_layer, false).await
+}
+
+/// Same as [`setup_test_router_with_waf`], with response verification enabled if `verify`.
+/// It's disabled otherwise, since the responses of the fake ICs aren't certified.
+async fn setup_test_router_inner(
+    tasks: &mut TaskManager,
+    http_client_hyper: Arc<dyn ClientHttp<Full<Bytes>>>,
+    extra_args: &[&str],
+    waf_layer: Option<WafLayer>,
+    verify: bool,
+) -> (Router, Vec<String>) {
     // SmallRng is Send which we require
     let mut rng: SmallRng = rand::make_rng();
 
@@ -147,7 +159,6 @@ pub async fn setup_test_router_with_waf(
 
     let args = vec![
         "",
-        "--ic-unsafe-disable-response-verification",
         "--network-trust-x-request-id-from",
         "127.0.0.0/8,::1/128",
         "--network-trust-x-real-ip-from",
@@ -168,6 +179,7 @@ pub async fn setup_test_router_with_waf(
         "http://127.0.0.1/vector",
     ]
     .into_iter()
+    .chain((!verify).then_some("--ic-unsafe-disable-response-verification"))
     .chain(extra_args.iter().copied())
     .collect::<Vec<_>>();
     let cli = Cli::parse_from(args);
@@ -327,6 +339,13 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
 
 /// Sends a GET request with the given headers from localhost and checks that it succeeded
 pub async fn get(router: &mut Router, uri: &str, headers: &[(HeaderName, &str)]) -> Response {
+    let resp = request(router, uri, headers).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    resp
+}
+
+/// Sends a GET request with the given headers from localhost
+pub async fn request(router: &mut Router, uri: &str, headers: &[(HeaderName, &str)]) -> Response {
     let mut req = Request::new(AxumBody::empty());
     *req.uri_mut() = Uri::try_from(uri).unwrap();
     for (k, v) in headers {
@@ -338,9 +357,7 @@ pub async fn get(router: &mut Router, uri: &str, headers: &[(HeaderName, &str)])
         ..Default::default()
     }));
 
-    let resp = router.call(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-    resp
+    router.call(req).await.unwrap()
 }
 
 /// Creates a test router that queries a [`CanisterClient`] and returns it along with
@@ -356,4 +373,24 @@ pub async fn setup_test_router_with_canister(
             .await;
 
     (router, domains[0].clone(), client)
+}
+
+/// Creates a test router with response verification enabled that sends its requests to the
+/// given fake IC, and returns it along with one of the domains that it serves
+pub async fn setup_test_router_with_verification(
+    http_client_hyper: Arc<dyn ClientHttp<Full<Bytes>>>,
+    extra_args: &[&str],
+) -> (Router, String) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let (router, domains) = setup_test_router_inner(
+        &mut TaskManager::new(),
+        http_client_hyper,
+        extra_args,
+        None,
+        true,
+    )
+    .await;
+
+    (router, domains[0].clone())
 }
