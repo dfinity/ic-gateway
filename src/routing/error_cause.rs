@@ -3,7 +3,10 @@ use std::{cell::RefCell, error::Error as StdError};
 use axum::response::{IntoResponse, Response};
 use candid::Principal;
 use fqdn::FQDN;
-use http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
+use http::{
+    HeaderValue, StatusCode,
+    header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE},
+};
 use ic_bn_lib::{
     hickory_resolver::net::NetError,
     http::{
@@ -48,6 +51,16 @@ const CANISTER_SECTION_TEMPLATE: &str =
 const RETRY_SECTION_TEMPLATE: &str = include_str!("error_pages/components/retry_section.html");
 const RETRY_LOGIC: &str = include_str!("error_pages/components/retry_logic.js");
 const APPEAL_SECTION: &str = include_str!("error_pages/components/appeal_section.html");
+/// The appeal form, which the appeal section shows in a frame
+const APPEAL_FORM_URL: &str = "https://forms.kebabstack.com/#/f/f5b48dbfd445c4";
+
+/// Content Security Policy of the HTML error pages.
+/// They're served on the origins of the dapps, so they're allowed to run only their own inline
+/// scripts & styles, and to frame only the appeal form: no script from another origin.
+const ERROR_PAGE_CSP: HeaderValue = HeaderValue::from_static(
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; \
+     frame-src https://forms.kebabstack.com; base-uri 'none'; form-action 'none'",
+);
 
 const ALTERNATE_ERROR: &str = include_str!("error_pages/caffeine_error.html");
 const ALTERNATE_ERROR_UNKNOWN_DOMAIN: &str =
@@ -589,7 +602,7 @@ impl IntoResponse for ErrorClientFacing {
         error_data.appeal_domain.clone_from(&ctx.authority);
 
         // Return an HTML error page if it was an HTTP request and it was sent from a browser.
-        let (body, content_type) = if ctx.request_type == RequestType::Http
+        let (body, content_type, html) = if ctx.request_type == RequestType::Http
             && ctx.is_browser
             && !ctx.disable_html_error_messages
         {
@@ -611,7 +624,7 @@ impl IntoResponse for ErrorClientFacing {
                 error_data.html()
             };
 
-            (msg, CONTENT_TYPE_HTML)
+            (msg, CONTENT_TYPE_HTML, true)
         } else {
             let msg = ErrorMessage {
                 error_type: self.to_string(),
@@ -622,7 +635,7 @@ impl IntoResponse for ErrorClientFacing {
             // this never fails
             let js = to_string_pretty(&msg).unwrap();
 
-            (js, CONTENT_TYPE_JSON)
+            (js, CONTENT_TYPE_JSON, false)
         };
 
         // Build the final response
@@ -634,9 +647,26 @@ impl IntoResponse for ErrorClientFacing {
             HeaderValue::from_str(&self.to_string()).unwrap(), // This should never fail
         );
         resp.headers_mut().insert(CONTENT_TYPE, content_type);
+        if html {
+            resp.headers_mut()
+                .insert(CONTENT_SECURITY_POLICY, ERROR_PAGE_CSP);
+        }
 
         resp
     }
+}
+
+/// URL of the appeal form's frame with the context of the error: the form gets it in the
+/// `ctx_*` parameters. The script in the appeal section adds the page's origin.
+fn appeal_form_url(domain: &str, canister_id: &str) -> String {
+    let params = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("embed", "1")
+        .append_pair("theme", "system")
+        .append_pair("ctx_domain", domain)
+        .append_pair("ctx_canister_id", canister_id)
+        .finish();
+
+    format!("{APPEAL_FORM_URL}?{params}")
 }
 
 struct ErrorData {
@@ -702,22 +732,24 @@ impl ErrorData {
             tpl = tpl.replace("{{CANISTER_SECTION}}", "");
         }
 
+        let canister_id = self.canister_id.map_or_default(|x| x.to_string());
+
         if self.appeal_section {
             let domain = self
                 .appeal_domain
                 .as_ref()
                 .map_or_default(|x| x.to_string());
 
+            // The URL goes into an attribute: it's URL-encoded already, so only `&` needs escaping
+            let url = appeal_form_url(&domain, &canister_id).replace('&', "&amp;");
             tpl = tpl.replace(
                 "{{APPEAL_SECTION}}",
-                &APPEAL_SECTION.replace("{{DOMAIN}}", &domain),
+                &APPEAL_SECTION.replace("{{APPEAL_FORM_URL}}", &url),
             );
         } else {
             tpl = tpl.replace("{{APPEAL_SECTION}}", "");
         }
 
-        // Used by both the canister & appeal sections
-        let canister_id = self.canister_id.map_or_default(|x| x.to_string());
         tpl.replace("{{CANISTER_ID}}", &canister_id)
     }
 }
@@ -1114,18 +1146,66 @@ mod test {
         assert!(!html.contains(r#"class="canister-error-section""#));
 
         // Appeal section: denylisting only
-        let appeal_form = "https://forms.kebabstack.com/embed.js";
         let html = ErrorClientFacing::Denylisted.data().html();
-        assert!(html.contains(appeal_form));
+        assert!(html.contains(r#"class="appeal-section""#));
         // Nothing known about the request -> empty values
-        assert!(html.contains(r#"data-context='{"domain":"","canister_id":""}'"#));
+        assert!(html.contains(&format!(
+            "data-src=\"{APPEAL_FORM_URL}?embed=1&amp;theme=system&amp;ctx_domain=&amp;ctx_canister_id=\""
+        )));
 
         let html = ErrorClientFacing::Forbidden.data().html();
-        assert!(!html.contains(appeal_form));
+        assert!(!html.contains(r#"class="appeal-section""#));
+        assert!(!html.contains(APPEAL_FORM_URL));
     }
 
     /// The appeal form gets the domain & canister id from the request context, so that
     /// appeals coming through a custom domain can be attributed to a canister.
+    #[test]
+    fn test_appeal_form_url() {
+        // Values are URL-encoded, so they can't add parameters or leave the attribute
+        assert_eq!(
+            appeal_form_url("foo.bar", "aaaaa-aa"),
+            format!(
+                "{APPEAL_FORM_URL}?embed=1&theme=system&ctx_domain=foo.bar&ctx_canister_id=aaaaa-aa"
+            )
+        );
+        assert_eq!(
+            appeal_form_url("a&b=\"<", ""),
+            format!(
+                "{APPEAL_FORM_URL}?embed=1&theme=system&ctx_domain=a%26b%3D%22%3C&ctx_canister_id="
+            )
+        );
+    }
+
+    /// HTML error pages carry a policy that blocks scripts from other origins,
+    /// the JSON responses don't need one
+    #[tokio::test]
+    async fn test_error_page_csp() {
+        for (is_browser, csp) in [(true, Some(ERROR_PAGE_CSP)), (false, None)] {
+            let context = RefCell::new(ErrorContext {
+                is_browser,
+                request_type: RequestType::Http,
+                ..Default::default()
+            });
+
+            ERROR_CONTEXT
+                .scope(context, async {
+                    let resp = ErrorClientFacing::Canister(CanisterError::Frozen).into_response();
+                    assert_eq!(
+                        resp.headers().get(CONTENT_SECURITY_POLICY).cloned(),
+                        csp,
+                        "browser: {is_browser}"
+                    );
+                })
+                .await;
+        }
+
+        let csp = ERROR_PAGE_CSP;
+        let csp = csp.to_str().unwrap();
+        assert!(csp.contains("script-src 'unsafe-inline';"));
+        assert!(csp.contains("frame-src https://forms.kebabstack.com;"));
+    }
+
     #[tokio::test]
     async fn test_appeal_section_context() {
         let canister_id = ic_bn_lib::principal!("s6hwe-laaaa-aaaab-qaeba-cai");
@@ -1142,22 +1222,39 @@ mod test {
             .scope(context, async {
                 let resp = ErrorClientFacing::Denylisted.into_response();
                 assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+                assert_eq!(
+                    resp.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+                    ERROR_PAGE_CSP
+                );
                 let body = resp.into_body().collect().await.unwrap().to_bytes();
                 let html = String::from_utf8(body.to_vec()).unwrap();
 
-                let context = html
-                    .split("data-context='")
+                // The form's frame gets the context in its URL
+                let src = html
+                    .split("data-src=\"")
                     .nth(1)
-                    .and_then(|x| x.split('\'').next())
-                    .unwrap();
-                let context: serde_json::Value = serde_json::from_str(context).unwrap();
+                    .and_then(|x| x.split('"').next())
+                    .unwrap()
+                    .replace("&amp;", "&");
+                let (base, params) = src.split_once('?').unwrap();
+                assert_eq!(base, APPEAL_FORM_URL);
+                let params = url::form_urlencoded::parse(params.as_bytes())
+                    .into_owned()
+                    .collect::<Vec<_>>();
                 assert_eq!(
-                    context,
-                    serde_json::json!({
-                        "domain": "foo.bar",
-                        "canister_id": canister_id.to_string(),
-                    })
+                    params,
+                    [
+                        ("embed", "1"),
+                        ("theme", "system"),
+                        ("ctx_domain", "foo.bar"),
+                        ("ctx_canister_id", &canister_id.to_string()),
+                    ]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
                 );
+
+                // No script from another origin runs in the page
+                assert!(!html.contains("<script src") && !html.contains(" src=\"http"));
+                assert!(!html.contains("embed.js"));
 
                 // It doesn't add the canister section to the page
                 assert!(!html.contains(r#"class="canister-error-section""#));

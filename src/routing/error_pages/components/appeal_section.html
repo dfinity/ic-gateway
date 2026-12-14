@@ -1,12 +1,17 @@
-        <!-- Appeal Form (Kebabstack Forms). The embed script inserts a self-resizing iframe after itself. -->
-        <!-- The context (domain, canister_id) is filled in by the gateway. -->
+        <!-- Appeal Form (Kebabstack Forms), in a cross-origin frame: this page runs no code from the form's host. -->
+        <!-- The gateway fills in the frame's URL with the context (domain, canister_id), the script below adds the page's origin. -->
         <div class="appeal-section">
-            <script
-              defer
-              src="https://forms.kebabstack.com/embed.js"
-              data-form="f5b48dbfd445c4"
-              data-theme="system"
-              data-context='{"domain":"{{DOMAIN}}","canister_id":"{{CANISTER_ID}}"}'>
+            <iframe
+              data-src="{{APPEAL_FORM_URL}}"
+              title="Appeal form"
+              referrerpolicy="no-referrer"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+              style="display:block;width:100%;border:0;min-height:240px;height:560px">
+            </iframe>
+            <script>
+              // Does what the form's embed script would: points the frame at the form with the
+              // page's origin, and resizes it to the height that the form reports.
+              (()=>{const frame=document.currentScript.previousElementSibling;const origin='https://forms.kebabstack.com';frame.src=frame.dataset.src+'&parent='+encodeURIComponent(location.origin);window.addEventListener('message',(e)=>{if(e.source!==frame.contentWindow||e.origin!==origin)return;const data=e.data||{};if(data.type==='kebabstack.forms.ready'){frame.contentWindow.postMessage({type:'kebabstack.forms.host'},origin)}else if(data.type==='kebabstack.forms.resize'){const height=Number(data.height);if(Number.isFinite(height)&&height>=100&&height<=20000)frame.style.height=Math.ceil(height)+'px'}})})();
             </script>
 
             <a href="https://forms.kebabstack.com/#/f/f5b48dbfd445c4" class="appeal-fallback-link">
