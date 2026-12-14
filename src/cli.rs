@@ -534,9 +534,9 @@ pub struct Metrics {
     /// Clients and canisters choose most of the label values, so otherwise they could make
     /// the number of series grow without bound. Past it, requests with a label set that wasn't
     /// seen before are recorded with all labels but the status set to `overflow` and counted in
-    /// `http_labels_overflow_total`. The `http_total` counter has at most this many series,
+    /// `http_labels_overflow_total`. The `http_total` counter so has at most this many series,
     /// and each of the 4 per-request histograms (with fewer labels, capped apart) at most this
-    /// many children.
+    /// many children, plus one overflow series or child for each status label value (up to 28).
     #[clap(env, long, default_value = "10000", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     pub metrics_max_label_sets: usize,
 
