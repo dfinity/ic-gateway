@@ -261,6 +261,9 @@ pub struct Ic {
     /// a replica) could serve a genuine body with a status & headers of its own. With 2 such
     /// responses get a 503 response verification error instead. With 1 they're served, but
     /// without the headers that have side effects in the browser (e.g. `Set-Cookie`, `Refresh`).
+    /// The others, `Content-Type` included, are still uncertified then: e.g. a text file holding
+    /// HTML could be served as `text/html`. Only 2 rules that out, at the cost of rejecting the
+    /// canisters that certify their responses with v1 only.
     /// Has no effect with `--ic-unsafe-disable-response-verification`.
     #[clap(env, long, default_value = "1", value_parser = RangedU64ValueParser::<u16>::new().range(1..=2))]
     pub ic_min_response_verification_version: u16,

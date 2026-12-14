@@ -9,8 +9,8 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{
-        ALT_SVC, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, FORWARDED, HOST,
-        LINK, LOCATION, PROXY_AUTHENTICATE, SET_COOKIE, WWW_AUTHENTICATE,
+        ALT_SVC, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED,
+        HOST, LINK, LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -46,7 +46,7 @@ pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 /// could add these to a genuine body on the dapp's origin. They're removed from the responses
 /// verified with v1, see `strip_v1_unsafe_headers()`.
 /// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
-const V1_UNSAFE_HEADERS: [HeaderName; 15] = [
+const V1_UNSAFE_HEADERS: [HeaderName; 16] = [
     // Set cookies on the dapp's origin
     SET_COOKIE,
     hname!("set-cookie2"),
@@ -70,7 +70,32 @@ const V1_UNSAFE_HEADERS: [HeaderName; 15] = [
     hname!("reporting-endpoints"),
     // Only reports, so it does nothing but send the page's URLs elsewhere
     CONTENT_SECURITY_POLICY_REPORT_ONLY,
+    // Keep the response in the browser's cache after the canister has changed it
+    // (the library drops `Cache-Control` for the same reason)
+    EXPIRES,
 ];
+
+/// `Referrer-Policy` values that send the page's full URL to other origins
+const LEAKY_REFERRER_POLICIES: [&str; 2] = ["unsafe-url", "no-referrer-when-downgrade"];
+
+/// Removes `Referrer-Policy` from a response that was verified with v1 if it has any of
+/// [`LEAKY_REFERRER_POLICIES`]. Without it the browser uses its own (safe) default,
+/// while the more restrictive policies are kept.
+fn strip_leaky_referrer_policy(headers: &mut HeaderMap) {
+    let leaky = headers.get_all(REFERRER_POLICY).iter().any(|v| {
+        v.to_str().map_or(true, |v| {
+            v.split(',').any(|x| {
+                LEAKY_REFERRER_POLICIES
+                    .iter()
+                    .any(|y| x.trim().eq_ignore_ascii_case(y))
+            })
+        })
+    });
+
+    if leaky {
+        headers.remove(REFERRER_POLICY);
+    }
+}
 
 /// Directives of `Content-Security-Policy` that send reports elsewhere:
 /// `report-uri` to the URL it gives, `report-to` to an endpoint the response defines
@@ -133,14 +158,18 @@ fn verified_with_v1(status: &IcResponseStatus) -> bool {
         .is_some_and(|v| v < 2)
 }
 
-/// Removes the headers with side effects in the browser (see [`V1_UNSAFE_HEADERS`])
-/// and the CSP reporting directives from a response that was verified with v1
+/// Removes the headers with side effects in the browser (see [`V1_UNSAFE_HEADERS`]),
+/// the CSP reporting directives and a leaky referrer policy from a response that was verified
+/// with v1. The headers that can't be removed or sanitized without breaking the dapp
+/// (e.g. `Content-Type`) stay uncertified: only `--ic-min-response-verification-version 2`
+/// protects them.
 fn strip_v1_unsafe_headers(headers: &mut HeaderMap) {
     for name in &V1_UNSAFE_HEADERS {
         headers.remove(name);
     }
 
     strip_csp_report_directives(headers);
+    strip_leaky_referrer_policy(headers);
 }
 
 /// Whether a response is a partial one verified with v1.
@@ -635,6 +664,8 @@ mod test {
                 "content-security-policy-report-only",
                 "script-src 'none'; report-uri https://evil.example",
             ),
+            ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
+            ("referrer-policy", "no-referrer, unsafe-url"),
             // Kept
             ("content-type", "text/html"),
             ("content-security-policy", "default-src 'self'"),
@@ -657,6 +688,40 @@ mod test {
                 "x-frame-options"
             ]
         );
+    }
+
+    /// The referrer policy is kept unless it sends full URLs to other origins
+    #[test]
+    fn test_strip_leaky_referrer_policy() {
+        let policy = |values: &[&'static str]| {
+            let mut headers = HeaderMap::new();
+            for v in values {
+                headers.append(REFERRER_POLICY, HeaderValue::from_static(v));
+            }
+
+            strip_v1_unsafe_headers(&mut headers);
+            headers
+                .get_all(REFERRER_POLICY)
+                .iter()
+                .map(|x| x.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        for v in [
+            "no-referrer",
+            "strict-origin-when-cross-origin",
+            "same-origin, origin",
+        ] {
+            assert_eq!(policy(&[v]), vec![v.to_string()], "{v}");
+        }
+        for v in [
+            &["unsafe-url"][..],
+            &["No-Referrer-When-Downgrade"],
+            &["no-referrer", "unsafe-url"],
+            &["strict-origin, unsafe-url"],
+        ] {
+            assert!(policy(v).is_empty(), "{v:?}");
+        }
     }
 
     /// The CSP is kept without its reporting directives
