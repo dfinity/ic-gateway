@@ -735,12 +735,11 @@ mod test {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // Empty or repeated `Range` vs. none or a single one
+        let repeated = &[(RANGE, "bytes=0-1"), (RANGE, "bytes=2-3")][..];
         for (first, second) in [
             (&[(RANGE, "")][..], &[][..]),
-            (
-                &[(RANGE, "bytes=0-1"), (RANGE, "bytes=2-3")][..],
-                &[(RANGE, "bytes=0-1")][..],
-            ),
+            (repeated, &[(RANGE, "bytes=0-1")][..]),
+            (repeated, &[][..]),
         ] {
             let before = calls.load(Ordering::SeqCst);
             let uri = format!("http://foo.example/page{before}");
@@ -771,6 +770,13 @@ mod test {
         assert!(matches!(status, CacheStatus::Miss(_)), "{status:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
+        // ...nor served from the cache, even when there's an entry for the URL
+        let (status, _) = call_uri(&router, uri, &[], Body::empty()).await;
+        assert!(matches!(status, CacheStatus::Hit(_)), "{status:?}");
+        let (status, _) = call_uri(&router, uri, &[], Body::from("foo")).await;
+        assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::RequestBody));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
         // A body that never arrives doesn't hold up a fresh URL for the others,
         // which would otherwise wait for the 5s lock timeout
         let uri = "http://foo.example/stalled";
@@ -781,7 +787,15 @@ mod test {
                 call_uri(&router, uri, &[], body).await
             }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Wait for the stalled request to reach the handler, which then waits for the body
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stalled request must reach the handler");
 
         let (status, body) = tokio::time::timeout(
             Duration::from_secs(2),
