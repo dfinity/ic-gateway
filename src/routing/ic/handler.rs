@@ -9,9 +9,9 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{
-        ALT_SVC, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED,
-        HOST, LAST_MODIFIED, LINK, LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE,
-        WWW_AUTHENTICATE,
+        ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY,
+        EXPIRES, FORWARDED, HOST, LAST_MODIFIED, LINK, LOCATION, PROXY_AUTHENTICATE,
+        REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -433,8 +433,12 @@ pub async fn handler(
                 if !ic_status.metadata.upgraded_to_update_call {
                     strip_unsafe_headers(response.headers_mut());
                 }
-                // Keeps it out of the cache, so that a forged body isn't replayed to others
+                // Keeps it out of the gateway's cache, so that a forged body isn't replayed
+                // to others, and out of the browser's & any downstream ones
                 response.extensions_mut().insert(UnverifiedResponse);
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 response
             }
         }
@@ -849,6 +853,7 @@ mod test {
                     headers: vec![
                         ("Content-Type".into(), "text/plain".into()),
                         ("Set-Cookie".into(), "session=evil".into()),
+                        ("Cache-Control".into(), "public, max-age=31536000".into()),
                     ],
                     body: chunk(0),
                     streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
@@ -904,6 +909,14 @@ mod test {
             assert_eq!(
                 resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
                 "text/plain"
+            );
+            // ...and no cache may store it
+            assert_eq!(
+                resp.headers()
+                    .get_all(CACHE_CONTROL)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                vec!["no-store"]
             );
             assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
         }
