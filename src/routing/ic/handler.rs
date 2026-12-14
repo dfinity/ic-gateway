@@ -37,22 +37,32 @@ use crate::routing::{
 /// Client's country code from the GeoIP lookup
 pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
+/// Whether a response is a partial one verified with v1.
+/// v1 certifies only the body, but neither the status code nor `Content-Range`,
+/// so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
+/// range of the asset, either while the library assembles a range-streamed response
+/// or in a buffered 206 response to an explicit range request.
+/// A legitimate v1 partial response can't exist anyway, as v1 certifies a single full-body
+/// hash per path, so these are always rejected on domains that require verification.
+fn partial_v1_response(status: &IcResponseStatus, http_status: StatusCode) -> bool {
+    status
+        .metadata
+        .response_verification_version
+        .is_some_and(|v| v < 2)
+        && (status.streaming || http_status == StatusCode::PARTIAL_CONTENT)
+}
+
 /// Whether a response can be served on a domain that requires verification.
-/// Only enforced with `--ic-reject-unverified-responses`.
+/// Only enforced with `--ic-reject-unverified-responses`, except for the v1 partial responses
+/// (see `partial_v1_response()`) that are always rejected.
 fn response_verified(
     status: &IcResponseStatus,
     http_status: StatusCode,
     query_after_update: bool,
 ) -> bool {
-    // Verified by the HTTP gateway library.
-    // v1 certifies only the body, but neither the status code nor `Content-Range`,
-    // so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
-    // range of the asset, either while the library assembles a range-streamed response
-    // or in a buffered 206 response to an explicit range request.
-    status
-        .metadata
-        .response_verification_version
-        .is_some_and(|v| v >= 2 || (!status.streaming && http_status != StatusCode::PARTIAL_CONTENT))
+    // Verified by the HTTP gateway library, but not a v1 partial response
+    (status.metadata.response_verification_version.is_some()
+        && !partial_v1_response(status, http_status))
         // Certified update call response, unless parts of the body were fetched afterwards
         // with unverified queries (streaming callbacks)
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
@@ -177,6 +187,7 @@ pub async fn handler(
         .await;
 
     let ic_status = IcResponseStatus::from(&resp);
+    let http_status = resp.canister_response.status();
 
     // Pick one of the responses depending on if there was an error
     let mut response = if let Some(e) = Option::<ErrorCause>::from(&bn_resp_meta) {
@@ -186,17 +197,16 @@ pub async fn handler(
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
     } else if verify
-        && state.reject_unverified_responses
-        && !response_verified(
-            &ic_status,
-            resp.canister_response.status(),
-            query_after_update,
-        )
+        && (partial_v1_response(&ic_status, http_status)
+            || (state.reject_unverified_responses
+                && !response_verified(&ic_status, http_status, query_after_update)))
     {
         // The library returns some responses unverified, or only partially verified, even when
         // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
         // callback chunks following an update call or v1 partial responses).
-        // With `--ic-reject-unverified-responses` never serve those on a certified domain.
+        // Never serve v1 partial responses on a certified domain: there's no legitimate use for
+        // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
+        // since legacy callback streaming of large bodies depends on them.
         ErrorCause::Backend(BackendError::ResponseVerification(
             "response could not be verified".into(),
         ))
@@ -231,6 +241,28 @@ mod test {
                 internal_error: None,
             },
         }
+    }
+
+    #[test]
+    fn test_partial_v1_response() {
+        const OK: StatusCode = StatusCode::OK;
+        const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
+
+        // v1: range-streamed or buffered 206
+        assert!(partial_v1_response(&status(true, false, Some(1)), OK));
+        assert!(partial_v1_response(&status(false, false, Some(1)), PARTIAL));
+        // v1: buffered full response
+        assert!(!partial_v1_response(&status(false, false, Some(1)), OK));
+        // v2 certifies the status code
+        assert!(!partial_v1_response(&status(true, false, Some(2)), OK));
+        assert!(!partial_v1_response(
+            &status(false, false, Some(2)),
+            PARTIAL
+        ));
+        // Unverified, left to `response_verified()`
+        assert!(!partial_v1_response(&status(true, false, None), OK));
+        assert!(!partial_v1_response(&status(false, false, None), PARTIAL));
+        assert!(!partial_v1_response(&status(false, true, None), OK));
     }
 
     #[test]
