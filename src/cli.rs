@@ -822,16 +822,12 @@ pub struct McpCli {
     #[clap(env, long, value_parser = parse_size_usize)]
     pub mcp_deploy_max_stored_size: Option<usize>,
 
-    /// SHA-256 (hex) of the sync plugins that MCP deploys may run besides the ones imcp2 knows.
-    /// A sync plugin runs code from the uploaded bundle inside the gateway's process, so adding
-    /// one is vouching for it. Set to an empty value to allow none.
-    /// The default is icp-cli-quickjs-plugin 0.1.0 (icp_js_plugin.wasm).
-    #[clap(
-        env,
-        long,
-        value_delimiter = ',',
-        default_value = "67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f"
-    )]
+    /// SHA-256 (hex) of extra sync plugins that MCP deploys may run, e.g. releases newer than
+    /// the ones imcp2 knows. A sync plugin runs code from the uploaded bundle inside the
+    /// gateway's process, so adding one is vouching for it.
+    /// The plugins that imcp2 knows always run, and this can't disable them: they include
+    /// icp-cli-quickjs-plugin 0.1.0, the static-site plugins and the asset canister plugin.
+    #[clap(env, long, value_delimiter = ',')]
     pub mcp_deploy_allowed_plugins: Vec<String>,
 
     /// Maximum linear memory of each sync plugin run. The runs take place inside the gateway's

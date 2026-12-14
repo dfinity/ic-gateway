@@ -341,10 +341,9 @@ mod test {
         assert_eq!(config.max_upload_bytes, 128 * 1024 * 1024);
         assert_eq!(config.max_extracted_bytes, 512 * 1024 * 1024);
         assert_eq!(config.max_stored_bytes, None);
-        assert_eq!(
-            config.allowed_plugins,
-            vec!["67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f".to_string()]
-        );
+        // No extra plugins: the QuickJS one is among those that imcp2 knows
+        // (`imcp2_core::deploy::KNOWN_PLUGINS`)
+        assert_eq!(config.allowed_plugins, Vec::<String>::new());
 
         // Each plugin run is bounded in memory, CPU time & duration
         assert_eq!(config.plugin_limits.memory_bytes, Some(1024 * 1024 * 1024));
@@ -389,7 +388,7 @@ mod test {
             Some(Duration::from_mins(2))
         );
 
-        // No extra plugins at all
+        // An empty value adds no extra plugins either
         let config = deploy_config_from(&["--mcp-deploy-allowed-plugins", ""]).unwrap();
         assert_eq!(config.allowed_plugins, Vec::<String>::new());
 
