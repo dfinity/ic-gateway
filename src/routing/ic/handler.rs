@@ -68,6 +68,28 @@ fn response_verified(
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
 }
 
+/// Whether a response must be rejected with a response verification error.
+/// `verify` tells if the request requires verification at all: it doesn't on raw domains
+/// and with `--ic-unsafe-disable-response-verification`.
+/// `reject_unverified` is `--ic-reject-unverified-responses`.
+fn reject_response(
+    status: &IcResponseStatus,
+    http_status: StatusCode,
+    query_after_update: bool,
+    verify: bool,
+    reject_unverified: bool,
+) -> bool {
+    // The library returns some responses unverified, or only partially verified, even when
+    // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
+    // callback chunks following an update call or v1 partial responses).
+    // Never serve v1 partial responses on a certified domain: there's no legitimate use for
+    // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
+    // since legacy callback streaming of large bodies depends on them.
+    verify
+        && (partial_v1_response(status, http_status)
+            || (reject_unverified && !response_verified(status, http_status, query_after_update)))
+}
+
 #[derive(derive_new::new)]
 pub struct HandlerState {
     client: HttpGatewayClient,
@@ -196,17 +218,14 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
-    } else if verify
-        && (partial_v1_response(&ic_status, http_status)
-            || (state.reject_unverified_responses
-                && !response_verified(&ic_status, http_status, query_after_update)))
-    {
-        // The library returns some responses unverified, or only partially verified, even when
-        // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
-        // callback chunks following an update call or v1 partial responses).
-        // Never serve v1 partial responses on a certified domain: there's no legitimate use for
-        // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
-        // since legacy callback streaming of large bodies depends on them.
+    } else if reject_response(
+        &ic_status,
+        http_status,
+        query_after_update,
+        verify,
+        state.reject_unverified_responses,
+    ) {
+        // Unverified or only partially verified, see `reject_response()`
         ErrorCause::Backend(BackendError::ResponseVerification(
             "response could not be verified".into(),
         ))
@@ -298,6 +317,110 @@ mod test {
         // Update call that is still streaming
         assert!(!response_verified(&status(true, true, None), OK, false));
         assert!(!response_verified(&status(true, true, None), OK, true));
+    }
+
+    #[test]
+    fn test_reject_response() {
+        const OK: StatusCode = StatusCode::OK;
+        const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
+
+        // (case, status, HTTP status, query after update, rejected by default, rejected with
+        // `--ic-reject-unverified-responses`)
+        let cases = [
+            // v1 partial responses: always rejected
+            (
+                "v1 buffered 206",
+                status(false, false, Some(1)),
+                PARTIAL,
+                false,
+                true,
+                true,
+            ),
+            (
+                "v1 range-streamed",
+                status(true, false, Some(1)),
+                OK,
+                false,
+                true,
+                true,
+            ),
+            // Verified: never rejected
+            (
+                "v1 buffered full",
+                status(false, false, Some(1)),
+                OK,
+                false,
+                false,
+                false,
+            ),
+            (
+                "v2 buffered 206",
+                status(false, false, Some(2)),
+                PARTIAL,
+                false,
+                false,
+                false,
+            ),
+            (
+                "v2 range-streamed",
+                status(true, false, Some(2)),
+                OK,
+                false,
+                false,
+                false,
+            ),
+            (
+                "update call",
+                status(false, true, None),
+                OK,
+                false,
+                false,
+                false,
+            ),
+            // Unverified: rejected only with the flag
+            (
+                "callback stream",
+                status(true, false, None),
+                OK,
+                false,
+                false,
+                true,
+            ),
+            (
+                "update call, buffered callbacks",
+                status(false, true, None),
+                OK,
+                true,
+                false,
+                true,
+            ),
+            (
+                "update call, callback stream",
+                status(true, true, None),
+                OK,
+                true,
+                false,
+                true,
+            ),
+        ];
+
+        for (case, status, http_status, query_after_update, default, strict) in cases {
+            let reject = |verify, reject_unverified| {
+                reject_response(
+                    &status,
+                    http_status,
+                    query_after_update,
+                    verify,
+                    reject_unverified,
+                )
+            };
+
+            assert_eq!(reject(true, false), default, "{case}: default");
+            assert_eq!(reject(true, true), strict, "{case}: strict");
+            // Raw domains and globally disabled verification: nothing is rejected
+            assert!(!reject(false, false), "{case}: no verification, default");
+            assert!(!reject(false, true), "{case}: no verification, strict");
+        }
     }
 
     /// The canister gets the client's country from the gateway's GeoIP lookup in `X-Country-Code`,

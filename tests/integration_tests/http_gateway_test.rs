@@ -324,7 +324,8 @@ pub async fn basic_http_gateway_test(env: &TestEnv) -> anyhow::Result<()> {
 
 // Test scenario:
 // - deploy special large assets canister via pocket-ic interface
-// - retrieve three different assets via HTTP client through ic-gateway endpoint
+// - retrieve three different assets via HTTP client through both ic-gateway endpoints
+//   (default and strict, since the latter must keep serving verified range-streamed responses)
 //   - an asset that fits in one chunk
 //   - an asset that requires two chunks and streaming
 //   - an asset that requires six chunks and streaming
@@ -350,35 +351,36 @@ pub async fn large_assets_http_gateway_test(env: &TestEnv) -> anyhow::Result<()>
     info!("setup HTTP client ...");
     let certified_domain = format!("{asset_canister_id}.{}", env.ic_gateway_domain);
 
+    // Both gateways listen on the same IP. The port of a resolve override is ignored,
+    // the one from the URL is used, so this client reaches either of them.
     let http_client = Client::builder()
         .resolve(certified_domain.as_str(), env.ic_gateway_addr)
         .build()
         .context(anyhow!("failed to build http client"))?;
 
     let test_cases = [
+        ("/long_asset_one_chunk", StatusCode::OK, ONE_CHUNK_ASSET_LEN),
         (
-            "/long_asset_one_chunk".to_string(),
-            StatusCode::OK,
-            ONE_CHUNK_ASSET_LEN,
-        ),
-        (
-            "/long_asset_two_chunks".to_string(),
+            "/long_asset_two_chunks",
             StatusCode::OK,
             TWO_CHUNKS_ASSET_LEN,
         ),
         (
-            "/long_asset_six_chunks".to_string(),
+            "/long_asset_six_chunks",
             StatusCode::OK,
             SIX_CHUNKS_ASSET_LEN,
         ),
     ];
 
-    for (path, expected_status_code, expected_response_size) in test_cases {
+    let test_cases = [env.ic_gateway_addr, env.ic_gateway_strict_addr]
+        .into_iter()
+        .flat_map(|gateway| test_cases.map(|(path, status, size)| (gateway, path, status, size)));
+
+    for (gateway, path, expected_status_code, expected_response_size) in test_cases {
         let mut request = {
             let asset_url = Url::parse(&format!(
-                "http://{certified_domain}:{}{}",
-                env.ic_gateway_addr.port(),
-                path,
+                "http://{certified_domain}:{}{path}",
+                gateway.port()
             ))
             .expect("failed to parse url");
             Request::new(Method::GET, asset_url)
@@ -388,7 +390,7 @@ pub async fn large_assets_http_gateway_test(env: &TestEnv) -> anyhow::Result<()>
             .insert("accept-encoding", hval!("gzip"));
 
         retry_async(
-            format!("requesting '{path}'"),
+            format!("requesting '{path}' from {gateway}"),
             RETRY_TIMEOUT,
             RETRY_INTERVAL,
             || async {
