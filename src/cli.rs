@@ -307,6 +307,11 @@ pub struct Ic {
     /// How frequently to poll the NNS for subnet routing table and type information
     #[clap(env, long, default_value = "1m", value_parser = parse_duration)]
     pub ic_routing_table_poll_interval: Duration,
+
+    /// Maximum time a single fetch of the routing table and subnet types may take, including
+    /// reading the responses. A fetch that exceeds it fails and the previous table is kept.
+    #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
+    pub ic_routing_table_fetch_timeout: Duration,
 }
 
 #[derive(Args)]
@@ -879,6 +884,7 @@ mod test {
         assert_eq!(cli.ic.ic_request_body_timeout, secs(30));
         assert_eq!(cli.ic.ic_request_timeout, secs(60));
         assert_eq!(cli.ic.ic_routing_table_poll_interval, secs(60));
+        assert_eq!(cli.ic.ic_routing_table_fetch_timeout, secs(30));
         assert_eq!(cli.cert.cert_provider_poll_interval, secs(5));
         assert_eq!(cli.domain.domain_custom_provider_poll_interval, secs(30));
         assert_eq!(cli.domain.domain_custom_provider_timeout, secs(30));

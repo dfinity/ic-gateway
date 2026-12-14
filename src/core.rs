@@ -337,6 +337,7 @@ pub async fn main(
             ic_agent.clone(),
             MAINNET_ROOT_SUBNET_ID,
             cli.ic.ic_routing_table_poll_interval,
+            cli.ic.ic_routing_table_fetch_timeout,
             &registry,
         ));
         health_manager.add(rtm.clone());

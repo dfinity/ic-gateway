@@ -23,7 +23,7 @@ use prometheus::{
     IntCounterVec, IntGauge, Registry, register_int_counter_vec_with_registry,
     register_int_gauge_with_registry,
 };
-use tokio::time::interval;
+use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -143,6 +143,8 @@ pub struct RoutingTableManager {
     /// `None` until the first successful fetch
     routing_table: Arc<ArcSwapOption<SubnetsRoutingTable>>,
     interval: Duration,
+    /// Deadline for fetching the data of all subnets in one refresh cycle
+    fetch_timeout: Duration,
     metrics: Metrics,
 }
 
@@ -177,15 +179,23 @@ impl RoutingTableManager {
         agent: Agent,
         root_subnet_id: Principal,
         interval: Duration,
+        fetch_timeout: Duration,
         registry: &Registry,
     ) -> Self {
-        Self::new_with_fetcher(Arc::new(agent), root_subnet_id, interval, registry)
+        Self::new_with_fetcher(
+            Arc::new(agent),
+            root_subnet_id,
+            interval,
+            fetch_timeout,
+            registry,
+        )
     }
 
     fn new_with_fetcher(
         fetcher: Arc<dyn AgentExt + Send + Sync + 'static>,
         root_subnet_id: Principal,
         interval: Duration,
+        fetch_timeout: Duration,
         registry: &Registry,
     ) -> Self {
         assert!(
@@ -199,6 +209,7 @@ impl RoutingTableManager {
             snapshot: Mutex::new(AHashMap::with_capacity(128)),
             routing_table: Arc::new(ArcSwapOption::empty()),
             interval,
+            fetch_timeout,
             metrics: Metrics::new(registry),
         }
     }
@@ -206,13 +217,18 @@ impl RoutingTableManager {
     /// Update the local snapshot with the fresh per-subnet data
     #[allow(clippy::cast_possible_wrap)]
     async fn refresh_snapshot(&self) -> Result<usize, Error> {
-        // Fetch the per-subnet data concurrently
+        // Fetch the per-subnet data concurrently.
+        // The API boundary nodes are only semi-trusted, and one that never completes its reply
+        // would otherwise stall the refresh (and the routing table along with it) for good.
         let start = Instant::now();
-        let results = self
-            .subnet_info_fetcher
-            .fetch_all_subnets_data(self.root_subnet_id, Some(80))
-            .await
-            .context("unable to fetch subnets data")?;
+        let results = timeout(
+            self.fetch_timeout,
+            self.subnet_info_fetcher
+                .fetch_all_subnets_data(self.root_subnet_id, Some(80)),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out after {}s", self.fetch_timeout.as_secs_f64()))?
+        .context("unable to fetch subnets data")?;
         let dur = start.elapsed();
         let subnets_count = results.len();
         self.metrics.subnets.set(subnets_count as i64);
@@ -314,7 +330,17 @@ impl Run for RoutingTableManager {
         int.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            match self.update_routing_table().await {
+            // Keep watching the token while the update is in progress
+            let result = tokio::select! {
+                () = token.cancelled() => {
+                    warn!("{self}: Shutting down");
+                    return Ok(());
+                }
+
+                v = self.update_routing_table() => v,
+            };
+
+            match result {
                 Ok(()) => {
                     // We have bootstrapped - switch to the normal polling interval
                     if int.period() != self.interval {
@@ -533,6 +559,7 @@ mod tests {
             Arc::new(fetcher),
             MAINNET_ROOT_SUBNET_ID,
             Duration::MAX,
+            Duration::from_secs(10),
             &Registry::new(),
         );
 
@@ -668,5 +695,125 @@ mod tests {
         }
 
         drop(snap);
+    }
+
+    /// Fetcher whose first `stalls` fetches never complete,
+    /// like an API boundary node that never finishes its reply
+    struct StallingAgent {
+        stalls: usize,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentExt for StallingAgent {
+        async fn fetch_subnet_ids(
+            &self,
+            _root_subnet_id: Principal,
+        ) -> Result<AHashSet<Principal>, AgentError> {
+            unimplemented!()
+        }
+
+        async fn fetch_subnet_data(
+            &self,
+            _subnet_id: &Principal,
+        ) -> Result<SubnetData, AgentError> {
+            unimplemented!()
+        }
+
+        async fn fetch_all_subnets_data(
+            &self,
+            _root_subnet_id: Principal,
+            _concurrency: Option<usize>,
+        ) -> Result<AHashMap<Principal, Result<SubnetData, AgentError>>, AgentError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.stalls {
+                std::future::pending::<()>().await;
+            }
+
+            Ok(create_data().into_iter().map(|(k, v)| (k, Ok(v))).collect())
+        }
+    }
+
+    fn stalling_manager(stalls: usize) -> RoutingTableManager {
+        RoutingTableManager::new_with_fetcher(
+            Arc::new(StallingAgent {
+                stalls,
+                calls: AtomicUsize::new(0),
+            }),
+            MAINNET_ROOT_SUBNET_ID,
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+            &Registry::new(),
+        )
+    }
+
+    /// A fetch that never completes fails the update at the deadline,
+    /// and the next one publishes the table
+    #[tokio::test]
+    async fn test_routing_table_manager_fetch_timeout() {
+        let manager = stalling_manager(1);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), manager.update_routing_table())
+            .await
+            .expect("the update must end at its deadline");
+        assert!(res.is_err());
+        assert!(!manager.healthy());
+
+        manager.update_routing_table().await.unwrap();
+        assert!(manager.healthy());
+        assert_eq!(
+            manager.lookup_subnet_type(&Principal::from_slice(&[0x30])),
+            Some(SubnetType::System)
+        );
+    }
+
+    /// The loop keeps refreshing after a stalled fetch, and stops on cancellation
+    /// even while a fetch is in progress
+    #[tokio::test]
+    async fn test_routing_table_manager_run() {
+        let manager = Arc::new(stalling_manager(2));
+        let token = CancellationToken::new();
+        let task = tokio::spawn({
+            let (manager, token) = (manager.clone(), token.clone());
+            async move { manager.run(token).await }
+        });
+
+        // Bootstraps despite the first fetches stalling (polled every 1s then)
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.healthy() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the routing table must be published");
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Cancelled while stuck in a fetch that never completes
+        let manager = Arc::new(RoutingTableManager::new_with_fetcher(
+            Arc::new(StallingAgent {
+                stalls: usize::MAX,
+                calls: AtomicUsize::new(0),
+            }),
+            MAINNET_ROOT_SUBNET_ID,
+            Duration::from_millis(10),
+            Duration::MAX,
+            &Registry::new(),
+        ));
+        let token = CancellationToken::new();
+        let task = tokio::spawn({
+            let (manager, token) = (manager.clone(), token.clone());
+            async move { manager.run(token).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the loop must stop while a fetch is in progress")
+            .unwrap()
+            .unwrap();
     }
 }
