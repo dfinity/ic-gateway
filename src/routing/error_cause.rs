@@ -51,16 +51,27 @@ const CANISTER_SECTION_TEMPLATE: &str =
 const RETRY_SECTION_TEMPLATE: &str = include_str!("error_pages/components/retry_section.html");
 const RETRY_LOGIC: &str = include_str!("error_pages/components/retry_logic.js");
 const APPEAL_SECTION: &str = include_str!("error_pages/components/appeal_section.html");
-/// The appeal form, which the appeal section shows in a frame
-const APPEAL_FORM_URL: &str = "https://forms.kebabstack.com/#/f/f5b48dbfd445c4";
+/// Origin of the appeal form, a macro so that the constants below can be built from it
+macro_rules! appeal_form_origin {
+    () => {
+        "https://forms.kebabstack.com"
+    };
+}
+
+/// Origin of the appeal form: the page frames it and talks to it, see the appeal section
+const APPEAL_FORM_ORIGIN: &str = appeal_form_origin!();
+/// The appeal form, which the appeal section shows in a frame and links to
+const APPEAL_FORM_URL: &str = concat!(appeal_form_origin!(), "/#/f/f5b48dbfd445c4");
 
 /// Content Security Policy of the HTML error pages.
 /// They're served on the origins of the dapps, so they're allowed to run only their own inline
 /// scripts & styles, and to frame only the appeal form: no script from another origin.
-const ERROR_PAGE_CSP: HeaderValue = HeaderValue::from_static(
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; \
-     frame-src https://forms.kebabstack.com; base-uri 'none'; form-action 'none'",
-);
+const ERROR_PAGE_CSP: HeaderValue = HeaderValue::from_static(concat!(
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
+    "frame-src ",
+    appeal_form_origin!(),
+    "; base-uri 'none'; form-action 'none'"
+));
 
 const ALTERNATE_ERROR: &str = include_str!("error_pages/caffeine_error.html");
 const ALTERNATE_ERROR_UNKNOWN_DOMAIN: &str =
@@ -744,7 +755,10 @@ impl ErrorData {
             let url = appeal_form_url(&domain, &canister_id).replace('&', "&amp;");
             tpl = tpl.replace(
                 "{{APPEAL_SECTION}}",
-                &APPEAL_SECTION.replace("{{APPEAL_FORM_URL}}", &url),
+                &APPEAL_SECTION
+                    .replace("{{APPEAL_FORM_URL}}", &url)
+                    .replace("{{APPEAL_FORM_ORIGIN}}", APPEAL_FORM_ORIGIN)
+                    .replace("{{APPEAL_FORM_LINK}}", APPEAL_FORM_URL),
             );
         } else {
             tpl = tpl.replace("{{APPEAL_SECTION}}", "");
@@ -1202,7 +1216,32 @@ mod test {
         let csp = ERROR_PAGE_CSP;
         let csp = csp.to_str().unwrap();
         assert!(csp.contains("script-src 'unsafe-inline';"));
-        assert!(csp.contains("frame-src https://forms.kebabstack.com;"));
+        assert!(csp.contains(&format!("frame-src {APPEAL_FORM_ORIGIN};")));
+    }
+
+    /// The frame, the policy that lets it in, the script that talks to it & the fallback link
+    /// all point to the same form
+    #[test]
+    fn test_appeal_form_origin() {
+        let origin = url::Url::parse(APPEAL_FORM_URL)
+            .unwrap()
+            .origin()
+            .ascii_serialization();
+        assert_eq!(origin, APPEAL_FORM_ORIGIN);
+
+        let csp = ERROR_PAGE_CSP;
+        assert!(
+            csp.to_str()
+                .unwrap()
+                .contains(&format!("frame-src {origin};"))
+        );
+
+        let html = ErrorClientFacing::Denylisted.data().html();
+        assert!(html.contains(&format!("data-src=\"{APPEAL_FORM_URL}?")));
+        assert!(html.contains(&format!("const origin='{origin}';")));
+        assert!(html.contains(&format!("href=\"{APPEAL_FORM_URL}\"")));
+        // Nowhere else
+        assert_eq!(html.matches("kebabstack.com").count(), 3);
     }
 
     /// The appeal form gets the domain & canister id from the request context, so that
