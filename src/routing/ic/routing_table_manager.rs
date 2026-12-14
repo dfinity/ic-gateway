@@ -17,7 +17,7 @@ use ic_bn_lib::{
     BoolYesNo,
     health::Healthy,
     ic::{AgentExt, CanisterRange, SubnetData},
-    ic_agent::{Agent, AgentError},
+    ic_agent::{Agent, AgentError, agent_error::TransportError},
     tasks::Run,
 };
 use prometheus::{
@@ -232,7 +232,13 @@ impl RoutingTableManager {
         let deadline = now
             .checked_add(self.fetch_timeout)
             .unwrap_or_else(|| now + Duration::from_hours(30 * 365 * 24));
-        let timed_out = || format!("timed out after {}s", self.fetch_timeout.as_secs_f64());
+        // The deadline is shared by the whole cycle, so a fetch may have waited less than that
+        let timed_out = || {
+            AgentError::TransportError(TransportError::Generic(format!(
+                "the refresh cycle's deadline ({}s) passed",
+                self.fetch_timeout.as_secs_f64()
+            )))
+        };
 
         let subnet_ids = timeout_at(
             deadline,
@@ -240,14 +246,14 @@ impl RoutingTableManager {
                 .fetch_subnet_ids(self.root_subnet_id),
         )
         .await
-        .unwrap_or_else(|_| Err(AgentError::MessageError(timed_out())))
+        .unwrap_or_else(|_| Err(timed_out()))
         .context("unable to fetch subnet IDs")?;
 
         let results = futures::stream::iter(subnet_ids)
             .map(|id| async move {
                 let res = timeout_at(deadline, self.subnet_info_fetcher.fetch_subnet_data(&id))
                     .await
-                    .unwrap_or_else(|_| Err(AgentError::MessageError(timed_out())));
+                    .unwrap_or_else(|_| Err(timed_out()));
                 (id, res)
             })
             .buffer_unordered(FETCH_CONCURRENCY)
