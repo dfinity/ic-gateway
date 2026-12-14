@@ -169,6 +169,7 @@ fn criterion_benchmark(c: &mut Criterion) {
     let state = Arc::new(HandlerState::new(
         client,
         false,
+        false,
         Duration::from_secs(60),
         10 * 1024 * 1024,
     ));

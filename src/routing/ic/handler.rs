@@ -37,7 +37,8 @@ use crate::routing::{
 /// Client's country code from the GeoIP lookup
 pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
-/// Whether a response can be served on a domain that requires verification
+/// Whether a response can be served on a domain that requires verification.
+/// Only enforced with `--ic-reject-unverified-responses`.
 fn response_verified(
     status: &IcResponseStatus,
     http_status: StatusCode,
@@ -61,6 +62,7 @@ fn response_verified(
 pub struct HandlerState {
     client: HttpGatewayClient,
     verify_response: bool,
+    reject_unverified_responses: bool,
     body_read_timeout: Duration,
     request_max_size: usize,
 }
@@ -184,6 +186,7 @@ pub async fn handler(
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
     } else if verify
+        && state.reject_unverified_responses
         && !response_verified(
             &ic_status,
             resp.canister_response.status(),
@@ -193,7 +196,7 @@ pub async fn handler(
         // The library returns some responses unverified, or only partially verified, even when
         // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
         // callback chunks following an update call or v1 partial responses).
-        // Never serve those on a certified domain.
+        // With `--ic-reject-unverified-responses` never serve those on a certified domain.
         ErrorCause::Backend(BackendError::ResponseVerification(
             "response could not be verified".into(),
         ))

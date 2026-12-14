@@ -29,7 +29,7 @@ use ic_bn_lib::{
 use itertools::Itertools;
 use prometheus::Registry;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, reload::Handle};
 
 use crate::{
@@ -69,6 +69,14 @@ pub async fn main(
 
     if cli.ic.ic_unsafe_disable_response_verification {
         warn!("Response verification is disabled");
+
+        if cli.ic.ic_reject_unverified_responses {
+            warn!(
+                "--ic-reject-unverified-responses has no effect since response verification is disabled"
+            );
+        }
+    } else if cli.ic.ic_reject_unverified_responses {
+        info!("Unverified responses on certified domains will be rejected");
     }
 
     // Make a list of all supported domains
