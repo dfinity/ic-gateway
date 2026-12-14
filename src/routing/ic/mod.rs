@@ -106,6 +106,12 @@ impl From<&HttpGatewayResponse> for IcResponseStatus {
     }
 }
 
+/// Marks a response that wasn't verified although its domain requires verification.
+/// Such responses are served only without `--ic-reject-unverified-responses`,
+/// and are never stored in the cache.
+#[derive(Clone, Copy, Debug)]
+pub struct UnverifiedResponse;
+
 pub async fn create_agent(
     cli: &Cli,
     http_service: Arc<dyn HttpService>,

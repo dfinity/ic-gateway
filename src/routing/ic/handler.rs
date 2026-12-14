@@ -28,7 +28,7 @@ use crate::routing::{
     CanisterId, RequestCtx,
     error_cause::{BackendError, CanisterError, ErrorCause},
     ic::{
-        IcResponseStatus,
+        IcResponseStatus, UnverifiedResponse,
         http_service::{CONTEXT, Context},
     },
     middleware::validate::authority_port,
@@ -68,26 +68,48 @@ fn response_verified(
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
 }
 
-/// Whether a response must be rejected with a response verification error.
+/// What to do with a response from the HTTP gateway library
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Serve it
+    Serve,
+    /// Serve it, but mark it with [`UnverifiedResponse`], since it wasn't verified
+    /// although its domain requires verification. It must not be cached.
+    ServeUnverified,
+    /// Reject it with a response verification error
+    Reject,
+}
+
+/// Decides what to do with a response from the HTTP gateway library.
 /// `verify` tells if the request requires verification at all: it doesn't on raw domains
 /// and with `--ic-unsafe-disable-response-verification`.
 /// `reject_unverified` is `--ic-reject-unverified-responses`.
-fn reject_response(
+fn response_verdict(
     status: &IcResponseStatus,
     http_status: StatusCode,
     query_after_update: bool,
     verify: bool,
     reject_unverified: bool,
-) -> bool {
+) -> Verdict {
+    if !verify {
+        return Verdict::Serve;
+    }
+
     // The library returns some responses unverified, or only partially verified, even when
     // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
     // callback chunks following an update call or v1 partial responses).
     // Never serve v1 partial responses on a certified domain: there's no legitimate use for
     // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
     // since legacy callback streaming of large bodies depends on them.
-    verify
-        && (partial_v1_response(status, http_status)
-            || (reject_unverified && !response_verified(status, http_status, query_after_update)))
+    if partial_v1_response(status, http_status) {
+        Verdict::Reject
+    } else if response_verified(status, http_status, query_after_update) {
+        Verdict::Serve
+    } else if reject_unverified {
+        Verdict::Reject
+    } else {
+        Verdict::ServeUnverified
+    }
 }
 
 #[derive(derive_new::new)]
@@ -218,21 +240,28 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
-    } else if reject_response(
-        &ic_status,
-        http_status,
-        query_after_update,
-        verify,
-        state.reject_unverified_responses,
-    ) {
-        // Unverified or only partially verified, see `reject_response()`
-        ErrorCause::Backend(BackendError::ResponseVerification(
-            "response could not be verified".into(),
-        ))
-        .into_response()
     } else {
-        // Convert the HTTP gateway library response into an Axum response
-        resp.canister_response.into_response()
+        match response_verdict(
+            &ic_status,
+            http_status,
+            query_after_update,
+            verify,
+            state.reject_unverified_responses,
+        ) {
+            // Unverified or only partially verified, see `response_verdict()`
+            Verdict::Reject => ErrorCause::Backend(BackendError::ResponseVerification(
+                "response could not be verified".into(),
+            ))
+            .into_response(),
+            // Convert the HTTP gateway library response into an Axum response
+            Verdict::Serve => resp.canister_response.into_response(),
+            Verdict::ServeUnverified => {
+                let mut response = resp.canister_response.into_response();
+                // Keeps it out of the cache, so that a forged body isn't replayed to others
+                response.extensions_mut().insert(UnverifiedResponse);
+                response
+            }
+        }
     };
 
     // Inject metadata
@@ -320,11 +349,13 @@ mod test {
     }
 
     #[test]
-    fn test_reject_response() {
+    fn test_response_verdict() {
+        use Verdict::{Reject, Serve, ServeUnverified};
+
         const OK: StatusCode = StatusCode::OK;
         const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
 
-        // (case, status, HTTP status, query after update, rejected by default, rejected with
+        // (case, status, HTTP status, query after update, verdict by default, verdict with
         // `--ic-reject-unverified-responses`)
         let cases = [
             // v1 partial responses: always rejected
@@ -333,80 +364,80 @@ mod test {
                 status(false, false, Some(1)),
                 PARTIAL,
                 false,
-                true,
-                true,
+                Reject,
+                Reject,
             ),
             (
                 "v1 range-streamed",
                 status(true, false, Some(1)),
                 OK,
                 false,
-                true,
-                true,
+                Reject,
+                Reject,
             ),
-            // Verified: never rejected
+            // Verified: always served
             (
                 "v1 buffered full",
                 status(false, false, Some(1)),
                 OK,
                 false,
-                false,
-                false,
+                Serve,
+                Serve,
             ),
             (
                 "v2 buffered 206",
                 status(false, false, Some(2)),
                 PARTIAL,
                 false,
-                false,
-                false,
+                Serve,
+                Serve,
             ),
             (
                 "v2 range-streamed",
                 status(true, false, Some(2)),
                 OK,
                 false,
-                false,
-                false,
+                Serve,
+                Serve,
             ),
             (
                 "update call",
                 status(false, true, None),
                 OK,
                 false,
-                false,
-                false,
+                Serve,
+                Serve,
             ),
-            // Unverified: rejected only with the flag
+            // Unverified: served (but not cached) by default, rejected with the flag
             (
                 "callback stream",
                 status(true, false, None),
                 OK,
                 false,
-                false,
-                true,
+                ServeUnverified,
+                Reject,
             ),
             (
                 "update call, buffered callbacks",
                 status(false, true, None),
                 OK,
                 true,
-                false,
-                true,
+                ServeUnverified,
+                Reject,
             ),
             (
                 "update call, callback stream",
                 status(true, true, None),
                 OK,
                 true,
-                false,
-                true,
+                ServeUnverified,
+                Reject,
             ),
         ];
 
         for (case, status, http_status, query_after_update, default, strict) in cases {
-            let reject = |verify, reject_unverified| {
-                reject_response(
+            let verdict = |verify, reject_unverified| {
+                response_verdict(
                     &status,
                     http_status,
                     query_after_update,
@@ -415,11 +446,19 @@ mod test {
                 )
             };
 
-            assert_eq!(reject(true, false), default, "{case}: default");
-            assert_eq!(reject(true, true), strict, "{case}: strict");
-            // Raw domains and globally disabled verification: nothing is rejected
-            assert!(!reject(false, false), "{case}: no verification, default");
-            assert!(!reject(false, true), "{case}: no verification, strict");
+            assert_eq!(verdict(true, false), default, "{case}: default");
+            assert_eq!(verdict(true, true), strict, "{case}: strict");
+            // Raw domains and globally disabled verification: everything is served as is
+            assert_eq!(
+                verdict(false, false),
+                Serve,
+                "{case}: no verification, default"
+            );
+            assert_eq!(
+                verdict(false, true),
+                Serve,
+                "{case}: no verification, strict"
+            );
         }
     }
 
