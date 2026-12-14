@@ -28,7 +28,7 @@ use crate::routing::{
     CanisterId, RequestCtx,
     error_cause::{BackendError, CanisterError, ErrorCause},
     ic::{
-        IcResponseStatus,
+        IcResponseStatus, UnverifiedResponse,
         http_service::{CONTEXT, Context},
     },
     middleware::validate::authority_port,
@@ -37,30 +37,86 @@ use crate::routing::{
 /// Client's country code from the GeoIP lookup
 pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
-/// Whether a response can be served on a domain that requires verification
+/// Whether a response is a partial one verified with v1.
+/// v1 certifies only the body, but neither the status code nor `Content-Range`,
+/// so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
+/// range of the asset, either while the library assembles a range-streamed response
+/// or in a buffered 206 response to an explicit range request.
+/// A legitimate v1 partial response can't exist anyway, as v1 certifies a single full-body
+/// hash per path, so these are always rejected on domains that require verification.
+fn partial_v1_response(status: &IcResponseStatus, http_status: StatusCode) -> bool {
+    status
+        .metadata
+        .response_verification_version
+        .is_some_and(|v| v < 2)
+        && (status.streaming || http_status == StatusCode::PARTIAL_CONTENT)
+}
+
+/// Whether a response can be served on a domain that requires verification.
+/// Only enforced with `--ic-reject-unverified-responses`, except for the v1 partial responses
+/// (see `partial_v1_response()`) that are always rejected.
 fn response_verified(
     status: &IcResponseStatus,
     http_status: StatusCode,
     query_after_update: bool,
 ) -> bool {
-    // Verified by the HTTP gateway library.
-    // v1 certifies only the body, but neither the status code nor `Content-Range`,
-    // so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
-    // range of the asset, either while the library assembles a range-streamed response
-    // or in a buffered 206 response to an explicit range request.
-    status
-        .metadata
-        .response_verification_version
-        .is_some_and(|v| v >= 2 || (!status.streaming && http_status != StatusCode::PARTIAL_CONTENT))
+    // Verified by the HTTP gateway library, but not a v1 partial response
+    (status.metadata.response_verification_version.is_some()
+        && !partial_v1_response(status, http_status))
         // Certified update call response, unless parts of the body were fetched afterwards
         // with unverified queries (streaming callbacks)
         || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
+}
+
+/// What to do with a response from the HTTP gateway library
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Serve it
+    Serve,
+    /// Serve it, but mark it with [`UnverifiedResponse`], since it wasn't verified
+    /// although its domain requires verification. It must not be cached.
+    ServeUnverified,
+    /// Reject it with a response verification error
+    Reject,
+}
+
+/// Decides what to do with a response from the HTTP gateway library.
+/// `verify` tells if the request requires verification at all: it doesn't on raw domains
+/// and with `--ic-unsafe-disable-response-verification`.
+/// `reject_unverified` is `--ic-reject-unverified-responses`.
+fn response_verdict(
+    status: &IcResponseStatus,
+    http_status: StatusCode,
+    query_after_update: bool,
+    verify: bool,
+    reject_unverified: bool,
+) -> Verdict {
+    if !verify {
+        return Verdict::Serve;
+    }
+
+    // The library returns some responses unverified, or only partially verified, even when
+    // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
+    // callback chunks following an update call or v1 partial responses).
+    // Never serve v1 partial responses on a certified domain: there's no legitimate use for
+    // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
+    // since legacy callback streaming of large bodies depends on them.
+    if partial_v1_response(status, http_status) {
+        Verdict::Reject
+    } else if response_verified(status, http_status, query_after_update) {
+        Verdict::Serve
+    } else if reject_unverified {
+        Verdict::Reject
+    } else {
+        Verdict::ServeUnverified
+    }
 }
 
 #[derive(derive_new::new)]
 pub struct HandlerState {
     client: HttpGatewayClient,
     verify_response: bool,
+    reject_unverified_responses: bool,
     body_read_timeout: Duration,
     request_max_size: usize,
 }
@@ -175,6 +231,7 @@ pub async fn handler(
         .await;
 
     let ic_status = IcResponseStatus::from(&resp);
+    let http_status = resp.canister_response.status();
 
     // Pick one of the responses depending on if there was an error
     let mut response = if let Some(e) = Option::<ErrorCause>::from(&bn_resp_meta) {
@@ -183,24 +240,28 @@ pub async fn handler(
     } else if let Some(e) = resp.metadata.internal_error {
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
-    } else if verify
-        && !response_verified(
-            &ic_status,
-            resp.canister_response.status(),
-            query_after_update,
-        )
-    {
-        // The library returns some responses unverified, or only partially verified, even when
-        // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
-        // callback chunks following an update call or v1 partial responses).
-        // Never serve those on a certified domain.
-        ErrorCause::Backend(BackendError::ResponseVerification(
-            "response could not be verified".into(),
-        ))
-        .into_response()
     } else {
-        // Convert the HTTP gateway library response into an Axum response
-        resp.canister_response.into_response()
+        match response_verdict(
+            &ic_status,
+            http_status,
+            query_after_update,
+            verify,
+            state.reject_unverified_responses,
+        ) {
+            // Unverified or only partially verified, see `response_verdict()`
+            Verdict::Reject => ErrorCause::Backend(BackendError::ResponseVerification(
+                "response could not be verified".into(),
+            ))
+            .into_response(),
+            // Convert the HTTP gateway library response into an Axum response
+            Verdict::Serve => resp.canister_response.into_response(),
+            Verdict::ServeUnverified => {
+                let mut response = resp.canister_response.into_response();
+                // Keeps it out of the cache, so that a forged body isn't replayed to others
+                response.extensions_mut().insert(UnverifiedResponse);
+                response
+            }
+        }
     };
 
     // Inject metadata
@@ -213,11 +274,22 @@ pub async fn handler(
 
 #[cfg(test)]
 mod test {
-    use ic_bn_lib::http::headers::X_REAL_IP;
+    use async_trait::async_trait;
+    use axum::body::{Body, to_bytes};
+    use candid::{CandidType, Decode, Deserialize, Encode, define_function};
+    use http_body_util::{BodyExt, Full};
+    use ic_bn_lib::{
+        http::{ClientHttp, headers::X_IC_ERROR_CAUSE, headers::X_REAL_IP},
+        ic_agent::agent::ReplyResponse,
+        ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
+    };
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
 
     use super::*;
-    use crate::test::{get, setup_test_router_with_canister};
+    use crate::test::{
+        generate_response, get, request, setup_test_router_with_canister,
+        setup_test_router_with_verification,
+    };
 
     fn status(streaming: bool, upgraded: bool, version: Option<u16>) -> IcResponseStatus {
         IcResponseStatus {
@@ -228,6 +300,28 @@ mod test {
                 internal_error: None,
             },
         }
+    }
+
+    #[test]
+    fn test_partial_v1_response() {
+        const OK: StatusCode = StatusCode::OK;
+        const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
+
+        // v1: range-streamed or buffered 206
+        assert!(partial_v1_response(&status(true, false, Some(1)), OK));
+        assert!(partial_v1_response(&status(false, false, Some(1)), PARTIAL));
+        // v1: buffered full response
+        assert!(!partial_v1_response(&status(false, false, Some(1)), OK));
+        // v2 certifies the status code
+        assert!(!partial_v1_response(&status(true, false, Some(2)), OK));
+        assert!(!partial_v1_response(
+            &status(false, false, Some(2)),
+            PARTIAL
+        ));
+        // Unverified, left to `response_verified()`
+        assert!(!partial_v1_response(&status(true, false, None), OK));
+        assert!(!partial_v1_response(&status(false, false, None), PARTIAL));
+        assert!(!partial_v1_response(&status(false, true, None), OK));
     }
 
     #[test]
@@ -263,6 +357,247 @@ mod test {
         // Update call that is still streaming
         assert!(!response_verified(&status(true, true, None), OK, false));
         assert!(!response_verified(&status(true, true, None), OK, true));
+    }
+
+    #[test]
+    fn test_response_verdict() {
+        use Verdict::{Reject, Serve, ServeUnverified};
+
+        const OK: StatusCode = StatusCode::OK;
+        const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
+
+        // (case, status, HTTP status, query after update, verdict by default, verdict with
+        // `--ic-reject-unverified-responses`)
+        let cases = [
+            // v1 partial responses: always rejected
+            (
+                "v1 buffered 206",
+                status(false, false, Some(1)),
+                PARTIAL,
+                false,
+                Reject,
+                Reject,
+            ),
+            (
+                "v1 range-streamed",
+                status(true, false, Some(1)),
+                OK,
+                false,
+                Reject,
+                Reject,
+            ),
+            // Verified: always served
+            (
+                "v1 buffered full",
+                status(false, false, Some(1)),
+                OK,
+                false,
+                Serve,
+                Serve,
+            ),
+            (
+                "v2 buffered 206",
+                status(false, false, Some(2)),
+                PARTIAL,
+                false,
+                Serve,
+                Serve,
+            ),
+            (
+                "v2 range-streamed",
+                status(true, false, Some(2)),
+                OK,
+                false,
+                Serve,
+                Serve,
+            ),
+            (
+                "update call",
+                status(false, true, None),
+                OK,
+                false,
+                Serve,
+                Serve,
+            ),
+            // Unverified: served (but not cached) by default, rejected with the flag
+            (
+                "callback stream",
+                status(true, false, None),
+                OK,
+                false,
+                ServeUnverified,
+                Reject,
+            ),
+            (
+                "update call, buffered callbacks",
+                status(false, true, None),
+                OK,
+                true,
+                ServeUnverified,
+                Reject,
+            ),
+            (
+                "update call, callback stream",
+                status(true, true, None),
+                OK,
+                true,
+                ServeUnverified,
+                Reject,
+            ),
+        ];
+
+        for (case, status, http_status, query_after_update, default, strict) in cases {
+            let verdict = |verify, reject_unverified| {
+                response_verdict(
+                    &status,
+                    http_status,
+                    query_after_update,
+                    verify,
+                    reject_unverified,
+                )
+            };
+
+            assert_eq!(verdict(true, false), default, "{case}: default");
+            assert_eq!(verdict(true, true), strict, "{case}: strict");
+            // Raw domains and globally disabled verification: everything is served as is
+            assert_eq!(
+                verdict(false, false),
+                Serve,
+                "{case}: no verification, default"
+            );
+            assert_eq!(
+                verdict(false, true),
+                Serve,
+                "{case}: no verification, strict"
+            );
+        }
+    }
+
+    /// Number of chunks in the body of [`CallbackStreamingCanister`]: more than the HTTP gateway
+    /// library fetches with callbacks before it gives up verifying the body (4 after the first one)
+    const STREAMED_CHUNKS: u64 = 6;
+
+    // The canister's legacy streaming types, as in `ic_utils::interfaces::http_request`.
+    // The library accepts any type of token & callback.
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingToken {
+        index: u64,
+    }
+
+    define_function!(StreamingCallback : () -> ());
+
+    #[derive(CandidType, Deserialize)]
+    struct CallbackStrategy {
+        callback: StreamingCallback,
+        token: StreamingToken,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    enum StreamingStrategy {
+        Callback(CallbackStrategy),
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingHttpResponse {
+        status_code: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        streaming_strategy: Option<StreamingStrategy>,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct StreamingCallbackHttpResponse {
+        body: Vec<u8>,
+        token: Option<StreamingToken>,
+    }
+
+    /// Fake IC whose canister answers `http_request` with a body of [`STREAMED_CHUNKS`] chunks
+    /// streamed with the legacy callback strategy, which the library serves unverified.
+    #[derive(Debug)]
+    struct CallbackStreamingCanister;
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for CallbackStreamingCanister {
+        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let envelope: Envelope = serde_cbor_2::from_slice(&body).unwrap();
+            let EnvelopeContent::Query {
+                canister_id,
+                method_name,
+                arg,
+                ..
+            } = envelope.content.into_owned()
+            else {
+                return Ok(generate_response(16));
+            };
+
+            let chunk = |index| format!("chunk{index}").into_bytes();
+            let reply = match method_name.as_str() {
+                "http_request" => Encode!(&StreamingHttpResponse {
+                    status_code: 200,
+                    headers: vec![],
+                    body: chunk(0),
+                    streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+                        callback: StreamingCallback::new(
+                            canister_id,
+                            "http_request_streaming_callback".into(),
+                        ),
+                        token: StreamingToken { index: 1 },
+                    })),
+                }),
+                "http_request_streaming_callback" => {
+                    let token = Decode!(&arg, StreamingToken).unwrap();
+                    Encode!(&StreamingCallbackHttpResponse {
+                        body: chunk(token.index),
+                        token: (token.index + 1 < STREAMED_CHUNKS).then(|| StreamingToken {
+                            index: token.index + 1,
+                        }),
+                    })
+                }
+                x => panic!("unexpected method {x}"),
+            }
+            .unwrap();
+
+            let reply = QueryResponse::Replied {
+                reply: ReplyResponse { arg: reply },
+                signatures: vec![],
+            };
+
+            Ok(Response::builder()
+                .header(http::header::CONTENT_TYPE, "application/cbor")
+                .body(Body::from(serde_cbor_2::to_vec(&reply).unwrap()))
+                .unwrap())
+        }
+    }
+
+    /// A body that the library didn't verify on a domain that requires verification is served
+    /// marked with [`UnverifiedResponse`] (which keeps it out of the cache) by default,
+    /// and rejected with `--ic-reject-unverified-responses`.
+    #[tokio::test]
+    async fn test_router_unverified_response() {
+        let canister = Arc::new(CallbackStreamingCanister);
+        let body = (0..STREAMED_CHUNKS)
+            .map(|x| format!("chunk{x}"))
+            .collect::<Vec<_>>()
+            .concat();
+
+        let (mut router, host) = setup_test_router_with_verification(canister.clone(), &[]).await;
+        for _ in 0..2 {
+            let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
+            assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
+            assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
+        }
+
+        let (mut router, host) =
+            setup_test_router_with_verification(canister, &["--ic-reject-unverified-responses"])
+                .await;
+        let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+            "backend_response_verification"
+        );
     }
 
     /// The canister gets the client's country from the gateway's GeoIP lookup in `X-Country-Code`,

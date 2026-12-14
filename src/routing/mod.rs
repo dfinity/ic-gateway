@@ -344,6 +344,7 @@ pub async fn setup_router(
     let state_handler = Arc::new(handler::HandlerState::new(
         ic_client,
         !cli.ic.ic_unsafe_disable_response_verification,
+        cli.ic.ic_reject_unverified_responses,
         cli.http_server.http_server_body_read_timeout,
         cli.ic.ic_request_max_size,
     ));
@@ -417,7 +418,8 @@ pub async fn setup_router(
                 let cache = Arc::new(builder.build().context("unable to build cache")?);
                 tasks.add_interval("cache", cache.clone(), Duration::from_secs(5));
 
-                // Keeps the responses whose caching policy is unknown out of the cache
+                // Keeps the responses whose caching policy is unknown, or that weren't verified,
+                // out of the cache
                 Ok(ServiceBuilder::new()
                     .layer(from_fn_with_state(cache, cache::middleware))
                     .layer(from_fn(cache::cache_policy_middleware))

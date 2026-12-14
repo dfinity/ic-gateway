@@ -247,6 +247,15 @@ pub struct Ic {
     #[clap(env, long)]
     pub ic_unsafe_disable_response_verification: bool,
 
+    /// Reject responses on certified (non-raw) domains that the HTTP gateway library returned
+    /// without verifying them, i.e. bodies streamed with the legacy callback strategy beyond
+    /// its verified budget or callback chunks following an update call.
+    /// They get a 503 response verification error instead. By default such responses are served.
+    /// Partial responses verified with v1 are rejected regardless of this option.
+    /// Has no effect with `--ic-unsafe-disable-response-verification`.
+    #[clap(env, long)]
+    pub ic_reject_unverified_responses: bool,
+
     /// Enable replica-signed queries in the agent.
     /// Since the responses' certificates are anyway validated - it makes the signed queries redundant.
     #[clap(env, long)]
@@ -740,6 +749,20 @@ mod test {
     fn test_cli() {
         let args: Vec<&str> = vec![];
         Cli::parse_from(args);
+    }
+
+    #[test]
+    fn test_reject_unverified_responses_is_opt_in() {
+        assert!(
+            !Cli::parse_from(["ic-gateway"])
+                .ic
+                .ic_reject_unverified_responses
+        );
+        assert!(
+            Cli::parse_from(["ic-gateway", "--ic-reject-unverified-responses"])
+                .ic
+                .ic_reject_unverified_responses
+        );
     }
 
     #[test]

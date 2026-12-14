@@ -22,7 +22,7 @@ use tracing::warn;
 use crate::routing::{
     CanisterId, RequestCtx,
     error_cause::ErrorCause,
-    ic::IcResponseStatus,
+    ic::{IcResponseStatus, UnverifiedResponse},
     middleware::cors::{X_OC_API_KEY, X_OC_JWT},
 };
 
@@ -59,6 +59,15 @@ fn has_cache_policy(response: &Response) -> bool {
         .get::<IcResponseStatus>()
         .and_then(|x| x.metadata.response_verification_version)
         .is_none_or(|v| v >= 2)
+}
+
+/// Checks if the response wasn't served unverified on a domain that requires verification.
+///
+/// Without `--ic-reject-unverified-responses` the handler serves such responses marked with
+/// [`UnverifiedResponse`]. They're never stored, otherwise a forged body would be replayed to
+/// everyone requesting the same URL until it expires.
+fn verified(response: &Response) -> bool {
+    response.extensions().get::<UnverifiedResponse>().is_none()
 }
 
 /// Cache key extractor that adds the resolved canister and verification mode to the URI key.
@@ -136,7 +145,8 @@ impl http_body::Body for UnsizedBody {
     }
 }
 
-/// Keeps the responses whose caching policy is unknown (see [`has_cache_policy`]) out of the cache.
+/// Keeps the responses whose caching policy is unknown (see [`has_cache_policy`]) and the
+/// unverified ones (see [`verified`]) out of the cache.
 /// Must run right inside of the cache layer.
 ///
 /// The cache can't be told to skip a particular response, but it never stores the ones with an
@@ -151,7 +161,7 @@ pub async fn cache_policy_middleware(request: Request, next: Next) -> Response {
     let response = next.run(request).await;
 
     // Only successful responses are cached
-    if !response.status().is_success() || has_cache_policy(&response) {
+    if !response.status().is_success() || (has_cache_policy(&response) && verified(&response)) {
         return response;
     }
 
@@ -571,45 +581,66 @@ mod test {
         }
     }
 
-    /// Responses verified with v1 lost the canister's `Cache-Control`, so they're never stored
+    /// Responses verified with v1 lost the canister's `Cache-Control`, and the unverified ones
+    /// served on a domain that requires verification could be forged, so they're never stored
     #[tokio::test]
-    async fn test_verification_v1_responses_arent_cached() {
-        for (version, cached) in [(Some(1), false), (Some(2), true), (None, true)] {
+    async fn test_v1_and_unverified_responses_arent_cached() {
+        // (verification version, upgraded to an update call, marked as unverified, cached)
+        let cases = [
+            (Some(1), false, false, false),
+            (Some(2), false, false, true),
+            // Raw domains, or a certified update call response
+            (None, false, false, true),
+            (None, true, false, true),
+            // E.g. an update call response completed with unverified callback queries
+            (None, true, true, false),
+        ];
+
+        for (version, upgraded, unverified, cached) in cases {
+            let case = format!("{version:?}, upgraded: {upgraded}, unverified: {unverified}");
+
             let mut router = cache_router(true, move |_| {
                 let mut resp = "hello".into_response();
                 resp.extensions_mut().insert(IcResponseStatus {
                     streaming: false,
                     metadata: HttpGatewayResponseMetadata {
-                        upgraded_to_update_call: false,
+                        upgraded_to_update_call: upgraded,
                         response_verification_version: version,
                         internal_error: None,
                     },
                 });
+                if unverified {
+                    resp.extensions_mut().insert(UnverifiedResponse);
+                }
                 resp
             });
 
             let mut statuses = vec![];
             for _ in 0..2 {
                 let (status, resp) = call(&mut router, &[]).await;
-                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.status(), StatusCode::OK, "{case}");
 
                 // The client still gets the response as it is
                 if !cached {
-                    assert_eq!(resp.headers().get(CONTENT_LENGTH).unwrap(), "5");
+                    assert_eq!(resp.headers().get(CONTENT_LENGTH).unwrap(), "5", "{case}");
                 }
-                assert_eq!(to_bytes(resp.into_body(), 100).await.unwrap(), "hello");
+                assert_eq!(
+                    to_bytes(resp.into_body(), 100).await.unwrap(),
+                    "hello",
+                    "{case}"
+                );
 
                 statuses.push(status);
             }
 
             if cached {
-                assert!(matches!(statuses[0], CacheStatus::Miss(_)), "{version:?}");
-                assert!(matches!(statuses[1], CacheStatus::Hit(_)), "{version:?}");
+                assert!(matches!(statuses[0], CacheStatus::Miss(_)), "{case}");
+                assert!(matches!(statuses[1], CacheStatus::Hit(_)), "{case}");
             } else {
                 assert_eq!(
                     statuses,
                     vec![CacheStatus::Bypass(CacheBypassReason::SizeUnknown); 2],
-                    "{version:?}"
+                    "{case}"
                 );
             }
         }
