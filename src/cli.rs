@@ -800,6 +800,53 @@ pub struct McpCli {
     /// Required if MCP is enabled.
     #[clap(env, long)]
     pub mcp_state_dir: Option<PathBuf>,
+
+    /// Maximum number of MCP deploys running at once across all sessions (each session runs
+    /// one at a time). Past it a deploy is refused. Each running deploy can hold a sync plugin
+    /// run (see `--mcp-deploy-plugin-max-memory`) and a bundle.
+    #[clap(env, long, default_value = "2", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
+    pub mcp_deploy_max_concurrent: usize,
+
+    /// Maximum size of an uploaded (compressed) MCP deploy archive
+    #[clap(env, long, default_value = "128MB", value_parser = parse_size_usize)]
+    pub mcp_deploy_max_upload_size: usize,
+
+    /// Maximum size of one MCP deploy's bundle once extracted, along with the copy of each
+    /// canister's module that the deploy keeps
+    #[clap(env, long, default_value = "512MB", value_parser = parse_size_usize)]
+    pub mcp_deploy_max_extracted_size: usize,
+
+    /// Maximum size of all the MCP deploy bundles held at once (under the state directory).
+    /// By default it's one bundle for each deploy running at once plus one.
+    #[clap(env, long, value_parser = parse_size_usize)]
+    pub mcp_deploy_max_stored_size: Option<usize>,
+
+    /// SHA-256 (hex) of the sync plugins that MCP deploys may run besides the ones imcp2 knows.
+    /// A sync plugin runs code from the uploaded bundle inside the gateway's process, so adding
+    /// one is vouching for it. Set to an empty value to allow none.
+    /// The default is icp-cli-quickjs-plugin 0.1.0 (icp_js_plugin.wasm).
+    #[clap(
+        env,
+        long,
+        value_delimiter = ',',
+        default_value = "67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f"
+    )]
+    pub mcp_deploy_allowed_plugins: Vec<String>,
+
+    /// Maximum linear memory of each sync plugin run. The runs take place inside the gateway's
+    /// process, up to `--mcp-deploy-max-concurrent` at once, so size it for that many to fit
+    /// with headroom: the runtime's own allocations come on top of it.
+    #[clap(env, long, default_value = "1GB", value_parser = parse_size)]
+    pub mcp_deploy_plugin_max_memory: u64,
+
+    /// Maximum CPU time of each sync plugin run (in whole seconds). The time it spends waiting
+    /// on canister calls isn't counted, see `--mcp-deploy-plugin-max-wall-clock`.
+    #[clap(env, long, default_value = "60s", value_parser = parse_duration)]
+    pub mcp_deploy_plugin_max_compute: Duration,
+
+    /// Maximum time each sync plugin run may take from start to finish, waiting included
+    #[clap(env, long, default_value = "10m", value_parser = parse_duration)]
+    pub mcp_deploy_plugin_max_wall_clock: Duration,
 }
 
 #[cfg(test)]
