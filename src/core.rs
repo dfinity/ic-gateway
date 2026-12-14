@@ -75,8 +75,20 @@ pub async fn main(
                 "--ic-reject-unverified-responses has no effect since response verification is disabled"
             );
         }
-    } else if cli.ic.ic_reject_unverified_responses {
-        info!("Unverified responses on certified domains will be rejected");
+
+        if cli.ic.ic_min_response_verification_version >= 2 {
+            warn!(
+                "--ic-min-response-verification-version has no effect since response verification is disabled"
+            );
+        }
+    } else {
+        if cli.ic.ic_reject_unverified_responses {
+            info!("Unverified responses on certified domains will be rejected");
+        }
+
+        if cli.ic.ic_min_response_verification_version >= 2 {
+            info!("Responses verified with v1 on certified domains will be rejected");
+        }
     }
 
     // Make a list of all supported domains
@@ -169,7 +181,8 @@ pub async fn main(
     // - Hyper client needs resolver
     // - Resolver needs Agent
     // - Agent needs Hyper client
-    let ic_agent_resolver = create_agent(cli, http_service, route_provider.clone(), None).await?;
+    let ic_agent_resolver =
+        create_agent(cli, http_service, route_provider.clone(), None, None).await?;
     let api_bn_resolver = ApiBnResolver::new(dns_resolver.clone(), ic_agent_resolver);
 
     // Least-load Hyper-based HTTP Client
@@ -294,9 +307,15 @@ pub async fn main(
     }
 
     // Create IC Agent for use by RoutingTableManager / MCP
-    let ic_agent = create_agent(cli, http_service_ll.clone(), route_provider.clone(), None)
-        .await
-        .context("unable to create agent for subnets info fetcher")?;
+    let ic_agent = create_agent(
+        cli,
+        http_service_ll.clone(),
+        route_provider.clone(),
+        None,
+        None,
+    )
+    .await
+    .context("unable to create agent for subnets info fetcher")?;
 
     // Create a routing table manager that handles per-subnet information fetching
     let routing_table_manager = if cli.misc.disable_routing_table_fetcher {
@@ -432,6 +451,7 @@ pub async fn main(
             http_service_ll.clone(),
             route_provider.clone(),
             identity,
+            None,
         )
         .await
         .context("unable to create an IC Agent for SMTP")?;

@@ -6,7 +6,7 @@ pub mod http_service;
 pub mod route_provider;
 pub mod routing_table_manager;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Error};
 use bytes::Bytes;
@@ -112,11 +112,14 @@ impl From<&HttpGatewayResponse> for IcResponseStatus {
 #[derive(Clone, Copy, Debug)]
 pub struct UnverifiedResponse;
 
+/// Creates an Agent. `max_polling_time` limits how long it polls for the result
+/// of an update call, the Agent's default (5 min) applies if it's `None`.
 pub async fn create_agent(
     cli: &Cli,
     http_service: Arc<dyn HttpService>,
     route_provider: Arc<dyn RouteProvider>,
     identity: Option<Secp256k1Identity>,
+    max_polling_time: Option<Duration>,
 ) -> Result<Agent, Error> {
     let mut builder = Agent::builder()
         .with_arc_http_middleware(http_service)
@@ -129,6 +132,10 @@ pub async fn create_agent(
 
     if let Some(identity) = identity {
         builder = builder.with_identity(identity);
+    }
+
+    if let Some(v) = max_polling_time {
+        builder = builder.with_max_polling_time(v);
     }
 
     let agent = builder.build().context("unable to build Agent")?;
@@ -160,7 +167,16 @@ pub async fn setup(
         cli.ic.ic_response_max_size,
     ));
 
-    let agent = create_agent(cli, http_service, route_provider, None).await?;
+    // The canister decides how long the update call that a query is upgraded to takes,
+    // so don't poll for its result past the time the handler waits for it anyway.
+    let agent = create_agent(
+        cli,
+        http_service,
+        route_provider,
+        None,
+        Some(cli.ic.ic_request_timeout),
+    )
+    .await?;
 
     let client = HttpGatewayClientBuilder::new()
         .with_agent(agent)

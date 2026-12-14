@@ -256,6 +256,23 @@ pub struct Ic {
     #[clap(env, long)]
     pub ic_reject_unverified_responses: bool,
 
+    /// Lowest response verification version accepted on certified (non-raw) domains: 1 or 2.
+    /// v1 certifies only the body, so whoever answers the query (an API boundary node or
+    /// a replica) could serve a genuine body with a status & headers of its own. With 2 such
+    /// responses get a 503 response verification error instead. With 1 they're served, but
+    /// without the headers that have side effects in the browser (e.g. `Set-Cookie`, `Refresh`).
+    /// Has no effect with `--ic-unsafe-disable-response-verification`.
+    #[clap(env, long, default_value = "1", value_parser = RangedU64ValueParser::<u16>::new().range(1..=2))]
+    pub ic_min_response_verification_version: u16,
+
+    /// Maximum time to process an HTTP request to a canister, the update call that its query
+    /// might be upgraded to included. The canister decides how long that call takes, so
+    /// without a limit it could hold the gateway's resources for as long as the Agent polls
+    /// for its result. Past it the request fails with a `backend_timeout` error.
+    /// It also limits how long the Agent polls for the result of such update calls.
+    #[clap(env, long, default_value = "60s", value_parser = parse_duration)]
+    pub ic_request_timeout: Duration,
+
     /// Enable replica-signed queries in the agent.
     /// Since the responses' certificates are anyway validated - it makes the signed queries redundant.
     #[clap(env, long)]
@@ -766,6 +783,28 @@ mod test {
     }
 
     #[test]
+    fn test_min_response_verification_version() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once(&"ic-gateway").chain(args))
+                .map(|x| x.ic.ic_min_response_verification_version)
+        };
+
+        // v1 is accepted by default
+        assert_eq!(parse(&[]).unwrap(), 1);
+        for v in ["1", "2"] {
+            assert_eq!(
+                parse(&["--ic-min-response-verification-version", v])
+                    .unwrap()
+                    .to_string(),
+                v
+            );
+        }
+        for v in ["0", "3"] {
+            assert!(parse(&["--ic-min-response-verification-version", v]).is_err());
+        }
+    }
+
+    #[test]
     fn test_blank_bypass_token_is_unset() {
         let token = |v: &str| {
             Cli::parse_from(["ic-gateway", "--rate-limit-bypass-token", v])
@@ -798,6 +837,7 @@ mod test {
         assert_eq!(cli.ic.ic_discovery_node_fetch_timeout, secs(30));
         assert_eq!(cli.ic.ic_request_retry_interval, Duration::from_millis(25));
         assert_eq!(cli.ic.ic_request_body_timeout, secs(30));
+        assert_eq!(cli.ic.ic_request_timeout, secs(60));
         assert_eq!(cli.ic.ic_routing_table_poll_interval, secs(60));
         assert_eq!(cli.cert.cert_provider_poll_interval, secs(5));
         assert_eq!(cli.domain.domain_custom_provider_poll_interval, secs(30));

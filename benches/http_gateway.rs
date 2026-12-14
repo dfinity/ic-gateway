@@ -170,8 +170,10 @@ fn criterion_benchmark(c: &mut Criterion) {
         client,
         false,
         false,
+        1,
         Duration::from_secs(60),
         10 * 1024 * 1024,
+        Duration::from_secs(60),
     ));
 
     let ctx = Arc::new(RequestCtx {

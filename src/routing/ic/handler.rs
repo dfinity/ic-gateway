@@ -7,8 +7,10 @@ use axum::{
 };
 use bytes::Bytes;
 use http::{
-    HeaderName, HeaderValue, StatusCode,
-    header::{FORWARDED, HOST},
+    HeaderMap, HeaderName, HeaderValue, StatusCode,
+    header::{
+        ALT_SVC, FORWARDED, HOST, LINK, LOCATION, PROXY_AUTHENTICATE, SET_COOKIE, WWW_AUTHENTICATE,
+    },
 };
 use ic_bn_lib::{
     geoip::CountryCode,
@@ -22,6 +24,7 @@ use ic_bn_lib::{
     },
 };
 use ic_http_gateway_protocol::{CanisterRequest, HttpGatewayClient, HttpGatewayRequestArgs};
+use tokio::time::timeout;
 
 use super::{BNRequestMetadata, BNResponseMetadata};
 use crate::routing::{
@@ -37,6 +40,51 @@ use crate::routing::{
 /// Client's country code from the GeoIP lookup
 pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 
+/// Response headers that make the browser do more than render the body.
+/// v1 certifies only the body, so whoever answers the query (an API boundary node or a replica)
+/// could add these to a genuine body on the dapp's origin. They're removed from the responses
+/// verified with v1, see `strip_v1_unsafe_headers()`.
+/// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
+const V1_UNSAFE_HEADERS: [HeaderName; 14] = [
+    // Set cookies on the dapp's origin
+    SET_COOKIE,
+    hname!("set-cookie2"),
+    // Navigate elsewhere
+    hname!("refresh"),
+    LOCATION,
+    // Wipe the origin's storage, cookies & service workers
+    hname!("clear-site-data"),
+    // Prompt for credentials (with a 401 or 407)
+    WWW_AUTHENTICATE,
+    PROXY_AUTHENTICATE,
+    // Load (`preload`, `modulepreload`) or prerender other resources
+    LINK,
+    hname!("speculation-rules"),
+    // Widen the scope of a service worker
+    hname!("service-worker-allowed"),
+    // Point the origin's later connections or reports elsewhere
+    ALT_SVC,
+    hname!("nel"),
+    hname!("report-to"),
+    hname!("reporting-endpoints"),
+];
+
+/// Whether a response was verified with v1, which doesn't certify the status code or headers
+fn verified_with_v1(status: &IcResponseStatus) -> bool {
+    status
+        .metadata
+        .response_verification_version
+        .is_some_and(|v| v < 2)
+}
+
+/// Removes the headers with side effects in the browser (see [`V1_UNSAFE_HEADERS`])
+/// from a response that was verified with v1
+fn strip_v1_unsafe_headers(headers: &mut HeaderMap) {
+    for name in &V1_UNSAFE_HEADERS {
+        headers.remove(name);
+    }
+}
+
 /// Whether a response is a partial one verified with v1.
 /// v1 certifies only the body, but neither the status code nor `Content-Range`,
 /// so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
@@ -45,11 +93,7 @@ pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 /// A legitimate v1 partial response can't exist anyway, as v1 certifies a single full-body
 /// hash per path, so these are always rejected on domains that require verification.
 fn partial_v1_response(status: &IcResponseStatus, http_status: StatusCode) -> bool {
-    status
-        .metadata
-        .response_verification_version
-        .is_some_and(|v| v < 2)
-        && (status.streaming || http_status == StatusCode::PARTIAL_CONTENT)
+    verified_with_v1(status) && (status.streaming || http_status == StatusCode::PARTIAL_CONTENT)
 }
 
 /// Whether a response can be served on a domain that requires verification.
@@ -83,16 +127,27 @@ enum Verdict {
 /// Decides what to do with a response from the HTTP gateway library.
 /// `verify` tells if the request requires verification at all: it doesn't on raw domains
 /// and with `--ic-unsafe-disable-response-verification`.
-/// `reject_unverified` is `--ic-reject-unverified-responses`.
+/// `reject_unverified` is `--ic-reject-unverified-responses`, `min_version` is
+/// `--ic-min-response-verification-version`.
 fn response_verdict(
     status: &IcResponseStatus,
     http_status: StatusCode,
     query_after_update: bool,
     verify: bool,
     reject_unverified: bool,
+    min_version: u16,
 ) -> Verdict {
     if !verify {
         return Verdict::Serve;
+    }
+
+    // Verified, but with a version that doesn't certify enough of the response
+    if status
+        .metadata
+        .response_verification_version
+        .is_some_and(|v| v < min_version)
+    {
+        return Verdict::Reject;
     }
 
     // The library returns some responses unverified, or only partially verified, even when
@@ -117,8 +172,11 @@ pub struct HandlerState {
     client: HttpGatewayClient,
     verify_response: bool,
     reject_unverified_responses: bool,
+    min_verification_version: u16,
     body_read_timeout: Duration,
     request_max_size: usize,
+    /// How long to wait for the HTTP gateway library's response, see `--ic-request-timeout`
+    request_timeout: Duration,
 }
 
 // Main HTTP->IC request handler
@@ -196,9 +254,14 @@ pub async fn handler(
         canister_id,
     };
 
-    // Store request context info
-    let (resp, bn_req_meta, bn_resp_meta, query_after_update) = CONTEXT
-        .scope(Context::new(), async {
+    // Store request context info.
+    // The canister decides how long the update call that a query is upgraded to takes, so
+    // the request is given a deadline: on expiry the future is dropped, which stops the Agent
+    // from polling for the result and releases the request's resources (e.g. its buffered body
+    // and concurrency permit).
+    let result = timeout(
+        state.request_timeout,
+        CONTEXT.scope(Context::new(), async {
             CONTEXT.with(|x| {
                 let hdr =
                     HeaderValue::from_maybe_shared(Bytes::from(request_id.to_string())).unwrap();
@@ -227,8 +290,13 @@ pub async fn handler(
             });
 
             (resp, bn_req_meta, bn_resp_meta, query_after_update)
-        })
-        .await;
+        }),
+    )
+    .await;
+
+    let Ok((resp, bn_req_meta, bn_resp_meta, query_after_update)) = result else {
+        return ErrorCause::Backend(BackendError::Timeout).into_response();
+    };
 
     let ic_status = IcResponseStatus::from(&resp);
     let http_status = resp.canister_response.status();
@@ -247,6 +315,7 @@ pub async fn handler(
             query_after_update,
             verify,
             state.reject_unverified_responses,
+            state.min_verification_version,
         ) {
             // Unverified or only partially verified, see `response_verdict()`
             Verdict::Reject => ErrorCause::Backend(BackendError::ResponseVerification(
@@ -254,7 +323,15 @@ pub async fn handler(
             ))
             .into_response(),
             // Convert the HTTP gateway library response into an Axum response
-            Verdict::Serve => resp.canister_response.into_response(),
+            Verdict::Serve => {
+                let mut response = resp.canister_response.into_response();
+                // On certified domains, don't let the uncertified headers of a v1 response
+                // have side effects in the browser
+                if verify && verified_with_v1(&ic_status) {
+                    strip_v1_unsafe_headers(response.headers_mut());
+                }
+                response
+            }
             Verdict::ServeUnverified => {
                 let mut response = resp.canister_response.into_response();
                 // Keeps it out of the cache, so that a forged body isn't replayed to others
@@ -447,30 +524,77 @@ mod test {
         ];
 
         for (case, status, http_status, query_after_update, default, strict) in cases {
-            let verdict = |verify, reject_unverified| {
+            let verdict = |verify, reject_unverified, min_version| {
                 response_verdict(
                     &status,
                     http_status,
                     query_after_update,
                     verify,
                     reject_unverified,
+                    min_version,
                 )
             };
 
-            assert_eq!(verdict(true, false), default, "{case}: default");
-            assert_eq!(verdict(true, true), strict, "{case}: strict");
+            assert_eq!(verdict(true, false, 1), default, "{case}: default");
+            assert_eq!(verdict(true, true, 1), strict, "{case}: strict");
+
+            // With `--ic-min-response-verification-version 2` the responses verified with v1
+            // are rejected as well, the others get the same verdict
+            let v1 = status.metadata.response_verification_version == Some(1);
+            for (reject_unverified, verdict_v1) in [(false, default), (true, strict)] {
+                assert_eq!(
+                    verdict(true, reject_unverified, 2),
+                    if v1 { Reject } else { verdict_v1 },
+                    "{case}: min v2, strict: {reject_unverified}"
+                );
+            }
+
             // Raw domains and globally disabled verification: everything is served as is
-            assert_eq!(
-                verdict(false, false),
-                Serve,
-                "{case}: no verification, default"
-            );
-            assert_eq!(
-                verdict(false, true),
-                Serve,
-                "{case}: no verification, strict"
-            );
+            for (reject_unverified, min_version) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+                assert_eq!(
+                    verdict(false, reject_unverified, min_version),
+                    Serve,
+                    "{case}: no verification, strict: {reject_unverified}, min v{min_version}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn test_strip_v1_unsafe_headers() {
+        let mut headers = HeaderMap::new();
+        for (k, v) in [
+            ("set-cookie", "session=evil"),
+            ("set-cookie", "other=evil"),
+            ("refresh", "0; url=https://evil.example"),
+            ("clear-site-data", "\"*\""),
+            ("www-authenticate", "Basic realm=\"evil\""),
+            ("link", "<https://evil.example/x.js>; rel=modulepreload"),
+            ("service-worker-allowed", "/"),
+            ("alt-svc", "h3=\"evil.example:443\""),
+            ("report-to", "{}"),
+            // Kept
+            ("content-type", "text/html"),
+            ("content-security-policy", "default-src 'self'"),
+            ("x-frame-options", "DENY"),
+            ("access-control-allow-origin", "*"),
+        ] {
+            headers.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+
+        strip_v1_unsafe_headers(&mut headers);
+
+        let mut left = headers.keys().map(HeaderName::as_str).collect::<Vec<_>>();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            vec![
+                "access-control-allow-origin",
+                "content-security-policy",
+                "content-type",
+                "x-frame-options"
+            ]
+        );
     }
 
     /// Number of chunks in the body of [`CallbackStreamingCanister`]: more than the HTTP gateway
@@ -597,6 +721,45 @@ mod test {
         assert_eq!(
             resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
             "backend_response_verification"
+        );
+    }
+
+    /// Fake IC that never answers, like a canister whose upgraded update call never completes
+    #[derive(Debug)]
+    struct StallingCanister;
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for StallingCanister {
+        async fn execute(&self, _req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            std::future::pending().await
+        }
+    }
+
+    /// The request fails with a timeout once `--ic-request-timeout` passes, whatever the IC does
+    #[tokio::test]
+    async fn test_router_request_timeout() {
+        let (mut router, host, _) =
+            setup_test_router_with_canister(&["--ic-request-timeout", "200ms"]).await;
+        // A working canister still answers
+        get(&mut router, &format!("http://{host}/"), &[]).await;
+
+        let (mut router, host) = setup_test_router_with_verification(
+            Arc::new(StallingCanister),
+            &["--ic-request-timeout", "200ms"],
+        )
+        .await;
+
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            request(&mut router, &format!("http://{host}/"), &[]),
+        )
+        .await
+        .expect("the request must end at its deadline");
+
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+            "backend_timeout"
         );
     }
 
