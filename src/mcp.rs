@@ -160,8 +160,18 @@ fn deploy_config(cli: &McpCli) -> Result<DeployConfig, Error> {
     if cli.mcp_deploy_plugin_max_wall_clock.is_zero() {
         bail!("MCP deploy plugin wall clock limit must be more than zero");
     }
-    if cli.mcp_deploy_max_extracted_size == 0 || cli.mcp_deploy_max_stored_size == Some(0) {
-        bail!("MCP deploy bundle size limits must be more than zero");
+    if cli.mcp_deploy_max_upload_size == 0
+        || cli.mcp_deploy_max_extracted_size == 0
+        || cli.mcp_deploy_max_stored_size == Some(0)
+    {
+        bail!("MCP deploy upload & bundle size limits must be more than zero");
+    }
+    // imcp2 would silently raise it to that, past the configured limit
+    if cli
+        .mcp_deploy_max_stored_size
+        .is_some_and(|x| x < cli.mcp_deploy_max_extracted_size)
+    {
+        bail!("MCP deploy stored size limit must be at least the extracted size limit");
     }
 
     Ok(DeployConfig {
@@ -391,8 +401,11 @@ mod test {
             &["--mcp-deploy-plugin-max-memory", "0"],
             &["--mcp-deploy-plugin-max-compute", "500ms"],
             &["--mcp-deploy-plugin-max-wall-clock", "0s"],
+            &["--mcp-deploy-max-upload-size", "0"],
             &["--mcp-deploy-max-extracted-size", "0"],
             &["--mcp-deploy-max-stored-size", "0"],
+            // Less than the extracted size limit (512 MiB by default)
+            &["--mcp-deploy-max-stored-size", "256MB"],
         ] {
             assert!(deploy_config_from(args).is_err(), "{args:?}");
         }

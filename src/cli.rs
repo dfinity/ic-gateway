@@ -818,6 +818,7 @@ pub struct McpCli {
 
     /// Maximum size of all the MCP deploy bundles held at once (under the state directory).
     /// By default it's one bundle for each deploy running at once plus one.
+    /// Must be at least `--mcp-deploy-max-extracted-size`.
     #[clap(env, long, value_parser = parse_size_usize)]
     pub mcp_deploy_max_stored_size: Option<usize>,
 
