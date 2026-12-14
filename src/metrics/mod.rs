@@ -140,17 +140,26 @@ impl LabelSets {
     /// Whether the label set is admitted: it is if it's known already or if there's room for it
     fn admit(&self, labels: &[&str]) -> bool {
         let hash = self.hasher.hash_one(labels);
-        if self.seen.read().unwrap().contains(&hash) {
-            return true;
+
+        // Nothing is ever removed, so once the set is full the unknown label sets are rejected
+        // under the read lock: the write lock is taken only to admit a new one
+        {
+            let seen = self.seen.read().unwrap();
+            if seen.contains(&hash) {
+                return true;
+            }
+            if seen.len() >= self.max {
+                return false;
+            }
         }
 
         let mut seen = self.seen.write().unwrap();
+        // It might have been added, or the set filled up, while we waited for the lock
         if seen.len() < self.max {
             seen.insert(hash);
             return true;
         }
 
-        // It might have been added while we waited for the lock
         seen.contains(&hash)
     }
 }
