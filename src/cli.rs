@@ -309,8 +309,10 @@ pub struct Ic {
     pub ic_routing_table_poll_interval: Duration,
 
     /// Maximum time a single fetch of the routing table and subnet types may take, including
-    /// reading the responses. The subnets whose data doesn't arrive by then count as failed,
-    /// and their previous data is kept. The table is published if enough of them succeeded.
+    /// reading the responses. If the list of subnets doesn't arrive by then, the whole update
+    /// fails and the previous table is kept. The subnets whose data doesn't arrive by then
+    /// count as failed and keep their data from earlier updates, if any: the table is published
+    /// if there's data for at least 2/3 of the listed subnets, the earlier data included.
     #[clap(env, long, default_value = "30s", value_parser = parse_duration)]
     pub ic_routing_table_fetch_timeout: Duration,
 }

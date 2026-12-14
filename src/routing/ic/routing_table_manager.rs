@@ -240,7 +240,7 @@ impl RoutingTableManager {
                 .fetch_subnet_ids(self.root_subnet_id),
         )
         .await
-        .map_err(|_| anyhow!(timed_out()))?
+        .unwrap_or_else(|_| Err(AgentError::MessageError(timed_out())))
         .context("unable to fetch subnet IDs")?;
 
         let results = futures::stream::iter(subnet_ids)
