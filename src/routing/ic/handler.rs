@@ -9,9 +9,9 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, StatusCode,
     header::{
-        ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY,
-        EXPIRES, FORWARDED, HOST, LAST_MODIFIED, LINK, LOCATION, PROXY_AUTHENTICATE,
-        REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
+        ACCESS_CONTROL_ALLOW_CREDENTIALS, ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY,
+        CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED, HOST, LAST_MODIFIED, LINK,
+        LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -77,6 +77,16 @@ const UNSAFE_HEADERS: [HeaderName; 17] = [
     // that the browser derives from the age of the last modification
     EXPIRES,
     LAST_MODIFIED,
+];
+
+/// Headers that tell the CDNs how to cache the response, taking precedence over `Cache-Control`
+/// (RFC 9213 and vendor-specific ones). They're removed from the responses whose headers aren't
+/// certified, like `Cache-Control` & `Expires`, and from the unverified responses, which no
+/// cache may store.
+const CDN_CACHE_HEADERS: [HeaderName; 3] = [
+    hname!("cdn-cache-control"),
+    hname!("cloudflare-cdn-cache-control"),
+    hname!("surrogate-control"),
 ];
 
 /// `Referrer-Policy` values that send the page's full URL to other origins
@@ -170,7 +180,7 @@ fn verified_with_v1(status: &IcResponseStatus) -> bool {
 /// `--ic-min-response-verification-version 2` for v1, `--ic-reject-unverified-responses`
 /// for the unverified ones.
 fn strip_unsafe_headers(headers: &mut HeaderMap) {
-    for name in &UNSAFE_HEADERS {
+    for name in UNSAFE_HEADERS.iter().chain(&CDN_CACHE_HEADERS) {
         headers.remove(name);
     }
 
@@ -253,7 +263,11 @@ fn response_verdict(
         Verdict::Reject
     } else if response_verified(status, http_status, query_after_update) {
         Verdict::Serve
-    } else if reject_unverified {
+    } else if reject_unverified
+        // An unverified query's `304` would make the browser or a cache reuse a body that it
+        // has for the current request. That of an update call reply is certified.
+        || (http_status == StatusCode::NOT_MODIFIED && !status.metadata.upgraded_to_update_call)
+    {
         Verdict::Reject
     } else {
         Verdict::ServeUnverified
@@ -427,18 +441,27 @@ pub async fn handler(
             }
             Verdict::ServeUnverified => {
                 let mut response = resp.canister_response.into_response();
+                // Keeps it out of the gateway's cache, so that a forged body isn't replayed
+                // to others
+                response.extensions_mut().insert(UnverifiedResponse);
+
+                let headers = response.headers_mut();
                 // Nothing certifies the headers of a query response that wasn't verified.
                 // Those of an update call reply are certified, even if a part of its body
                 // was fetched with unverified queries afterwards.
                 if !ic_status.metadata.upgraded_to_update_call {
-                    strip_unsafe_headers(response.headers_mut());
+                    strip_unsafe_headers(headers);
+                    // Unlike a certified one, the body might be specific to the user,
+                    // so other origins mustn't be allowed to read it with the user's credentials
+                    headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
                 }
-                // Keeps it out of the gateway's cache, so that a forged body isn't replayed
-                // to others, and out of the browser's & any downstream ones
-                response.extensions_mut().insert(UnverifiedResponse);
-                response
-                    .headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+                // Nor may the browser or any downstream cache store it
+                for name in &CDN_CACHE_HEADERS {
+                    headers.remove(name);
+                }
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
                 response
             }
         }
@@ -624,6 +647,23 @@ mod test {
                 ServeUnverified,
                 Reject,
             ),
+            // An unverified query's 304 is never served, an update call reply's is
+            (
+                "unverified query 304",
+                status(false, false, None),
+                StatusCode::NOT_MODIFIED,
+                false,
+                Reject,
+                Reject,
+            ),
+            (
+                "update call 304, buffered callbacks",
+                status(false, true, None),
+                StatusCode::NOT_MODIFIED,
+                true,
+                ServeUnverified,
+                Reject,
+            ),
         ];
 
         for (case, status, http_status, query_after_update, default, strict) in cases {
@@ -682,6 +722,8 @@ mod test {
             ),
             ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
             ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
+            ("cdn-cache-control", "max-age=86400"),
+            ("surrogate-control", "max-age=86400"),
             ("referrer-policy", "no-referrer, unsafe-url"),
             // Kept
             ("content-type", "text/html"),
@@ -854,6 +896,12 @@ mod test {
                         ("Content-Type".into(), "text/plain".into()),
                         ("Set-Cookie".into(), "session=evil".into()),
                         ("Cache-Control".into(), "public, max-age=31536000".into()),
+                        ("CDN-Cache-Control".into(), "max-age=31536000".into()),
+                        (
+                            "Access-Control-Allow-Origin".into(),
+                            "https://evil.example".into(),
+                        ),
+                        ("Access-Control-Allow-Credentials".into(), "true".into()),
                     ],
                     body: chunk(0),
                     streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
@@ -900,7 +948,10 @@ mod test {
             .collect::<Vec<_>>()
             .concat();
 
-        let (mut router, host) = setup_test_router_with_verification(canister.clone(), &[]).await;
+        // The canister's CORS headers are passed on with `--cors-canister-passthrough`
+        let (mut router, host) =
+            setup_test_router_with_verification(canister.clone(), &["--cors-canister-passthrough"])
+                .await;
         for _ in 0..2 {
             let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
             assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
@@ -910,6 +961,12 @@ mod test {
                 resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
                 "text/plain"
             );
+            // ...nor are other origins allowed to read it with the user's credentials
+            assert!(
+                resp.headers()
+                    .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                    .is_none()
+            );
             // ...and no cache may store it
             assert_eq!(
                 resp.headers()
@@ -918,6 +975,7 @@ mod test {
                     .collect::<Vec<_>>(),
                 vec!["no-store"]
             );
+            assert!(resp.headers().get("cdn-cache-control").is_none());
             assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
         }
 
