@@ -111,8 +111,14 @@ const LABELS_HTTP: &[&str] = &[
 /// (`http_client_request_duration_sec`).
 const LABELS_HTTP_HISTOGRAM: usize = 6;
 
-/// Value of each label of the requests that [`LabelSets`] doesn't admit
+/// Value of the labels of the requests that [`LabelSets`] doesn't admit, but the status
 const LABEL_OVERFLOW: &str = "overflow";
+
+/// Index of the status in [`LABELS_HTTP`], which the overflow labels keep.
+/// It takes a few bounded values (see `status_label()`), and the error rates stay visible.
+const LABEL_STATUS: usize = 3;
+// The histograms have it too
+const _: () = assert!(LABEL_STATUS < LABELS_HTTP_HISTOGRAM);
 
 /// Caps the number of distinct label sets of the per-request metrics.
 ///
@@ -120,7 +126,8 @@ const LABEL_OVERFLOW: &str = "overflow";
 /// and the metrics' children are never removed, so otherwise they could make the gateway keep
 /// an ever growing number of series, and spend ever more time encoding them.
 /// Once the cap is reached, the requests with a label set that isn't known yet are recorded
-/// with all labels set to [`LABEL_OVERFLOW`] instead.
+/// with all labels but the status set to [`LABEL_OVERFLOW`] instead. That's at most one more
+/// label set for each value of the status.
 struct LabelSets {
     /// Hashes of the admitted label sets
     seen: RwLock<AHashSet<u64>>,
@@ -221,19 +228,25 @@ impl HttpMetrics {
     ) -> Self {
         let labels_histogram = &LABELS_HTTP[..LABELS_HTTP_HISTOGRAM];
 
+        let labels_overflow = register_int_counter_vec_with_registry!(
+            "http_labels_overflow_total",
+            "Counts the requests recorded with the overflow labels since there were too many distinct label sets",
+            &["metrics"],
+            registry
+        )
+        .unwrap();
+        // Have them exported from the start, so that their first increase can be seen
+        for x in ["http_total", "histograms"] {
+            labels_overflow.with_label_values(&[x]);
+        }
+
         Self {
             log_requests,
             vector,
             label_sets: Arc::new(LabelSets::new(max_label_sets)),
             label_sets_histogram: Arc::new(LabelSets::new(max_label_sets)),
 
-            labels_overflow: register_int_counter_vec_with_registry!(
-                "http_labels_overflow_total",
-                "Counts the requests recorded with the overflow labels since there were too many distinct label sets",
-                &["metrics"],
-                registry
-            )
-            .unwrap(),
+            labels_overflow,
 
             requests: register_int_counter_vec_with_registry!(
                 "http_total",
@@ -290,7 +303,8 @@ impl HttpMetrics {
         request_size: u64,
         response_size: u64,
     ) {
-        let overflow = [LABEL_OVERFLOW; LABELS_HTTP.len()];
+        let mut overflow = [LABEL_OVERFLOW; LABELS_HTTP.len()];
+        overflow[LABEL_STATUS] = labels[LABEL_STATUS];
 
         let labels_histogram = &labels[..LABELS_HTTP_HISTOGRAM];
         let labels_histogram = if self.label_sets_histogram.admit(labels_histogram) {
@@ -678,6 +692,32 @@ mod test {
         "http_response_size",
     ];
 
+    /// Labels of each child of the metric family with the given name
+    fn labels_of(
+        registry: &Registry,
+        name: &str,
+    ) -> Vec<std::collections::HashMap<String, String>> {
+        registry
+            .gather()
+            .iter()
+            .find(|x| x.name() == name)
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|x| {
+                x.get_label()
+                    .iter()
+                    .map(|l| (l.name().to_string(), l.value().to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_label_status_index() {
+        assert_eq!(LABELS_HTTP[LABEL_STATUS], "status");
+    }
+
     /// Number of lines of the encoded metrics, i.e. of series (and their descriptions)
     fn encoded_lines(registry: &Registry) -> usize {
         std::str::from_utf8(&runner::encode(registry).unwrap())
@@ -694,15 +734,25 @@ mod test {
         let registry = Registry::new();
         let metrics = HttpMetrics::new(&registry, false, None, MAX);
 
-        for status in 100..200 {
-            let status = status.to_string();
-            let labels = ["", "GET", "HTTP/1.1", &status, "", "", "", "", ""];
+        // Both overflow counters are exported before anything overflows
+        assert_eq!(children(&registry, "http_labels_overflow_total"), 2);
+
+        for i in 0..100 {
+            let error = format!("error{i}");
+            let labels = ["", "GET", "HTTP/1.1", "503", &error, "", "", "", ""];
             metrics.observe(&labels, Duration::ZERO, Duration::ZERO, 0, 0);
         }
 
+        // One overflow child, which has the status
         for name in HISTOGRAMS {
             assert_eq!(children(&registry, name), MAX + 1, "{name}");
         }
+        let overflow = labels_of(&registry, "http_duration_sec")
+            .into_iter()
+            .find(|x| x["method"] == LABEL_OVERFLOW)
+            .unwrap();
+        assert_eq!(overflow["status"], "503");
+        assert_eq!(overflow["error"], LABEL_OVERFLOW);
         assert_eq!(
             metrics
                 .labels_overflow
@@ -757,9 +807,20 @@ mod test {
         let overflows =
             |metrics_: &str| metrics.labels_overflow.with_label_values(&[metrics_]).get();
 
-        // At most `MAX` label sets, plus the overflow one
-        assert_eq!(children(&registry, "http_total"), MAX + 1);
+        // At most `MAX` label sets, plus an overflow one for some of the statuses
+        let overflow_children = children(&registry, "http_total") - MAX;
+        assert!(
+            (1..=statuses.len()).contains(&overflow_children),
+            "{overflow_children}"
+        );
         assert_eq!(overflows("http_total"), (combinations - MAX) as u64);
+        // ...which keep the status
+        for labels in labels_of(&registry, "http_total") {
+            if labels["method"] == LABEL_OVERFLOW {
+                assert!(statuses.contains(&labels["status"]), "{labels:?}");
+                assert_eq!(labels["upstream"], LABEL_OVERFLOW);
+            }
+        }
         // ...while the histograms, which have fewer labels, have room for all of theirs
         for name in HISTOGRAMS {
             assert_eq!(
@@ -770,16 +831,20 @@ mod test {
         }
         assert_eq!(overflows("histograms"), 0);
 
-        // Further requests with new labels don't add any series, and the histograms keep
-        // recording them under the children they have
-        let lines = encoded_lines(&registry);
-        for upstream in &upstreams {
+        // Further requests with new labels don't add any series, besides the overflow one
+        // of their status, and the histograms keep recording them under the children they have
+        let observe = |upstream: &str| {
             let labels = [
                 "TLSv1_3", "GET", "HTTP/2.0", "200", "", "MISS", "none", "x", upstream,
             ];
             metrics.observe(&labels, Duration::ZERO, Duration::ZERO, 0, 0);
+        };
+        observe("new");
+        let (lines, total) = (encoded_lines(&registry), children(&registry, "http_total"));
+        for upstream in &upstreams {
+            observe(upstream);
         }
-        assert_eq!(children(&registry, "http_total"), MAX + 1);
+        assert_eq!(children(&registry, "http_total"), total);
         assert_eq!(encoded_lines(&registry), lines);
         assert_eq!(overflows("histograms"), 0);
 

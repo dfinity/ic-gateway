@@ -533,7 +533,7 @@ pub struct Metrics {
     /// Maximum number of distinct label sets of the per-request HTTP metrics.
     /// Clients and canisters choose most of the label values, so otherwise they could make
     /// the number of series grow without bound. Past it, requests with a label set that wasn't
-    /// seen before are recorded with all labels set to `overflow` and counted in
+    /// seen before are recorded with all labels but the status set to `overflow` and counted in
     /// `http_labels_overflow_total`. The `http_total` counter has at most this many series,
     /// and each of the 4 per-request histograms (with fewer labels, capped apart) at most this
     /// many children.
