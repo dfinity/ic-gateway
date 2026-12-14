@@ -736,4 +736,27 @@ mod tests {
             vec![expected.clone(), expected]
         );
     }
+
+    /// A request that passes `should_render()` but has no safe URL to render
+    /// (a query-only path, which reads as `/`) is passed on as usual instead of failing
+    #[tokio::test]
+    async fn test_prerender_middleware_no_renderer_url() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let mut parts = Uri::from_static("https://caffeine.xyz/").into_parts();
+        parts.path_and_query = Some(PathAndQuery::from_static("?q=1"));
+        let uri = Uri::from_parts(parts).unwrap();
+        assert_eq!(uri.path(), "/");
+
+        let mut req = Request::new(Body::empty());
+        *req.uri_mut() = uri;
+        req.headers_mut()
+            .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "direct");
+        assert!(renderer.0.lock().unwrap().is_empty());
+    }
 }
