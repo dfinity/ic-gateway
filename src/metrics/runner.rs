@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Instant};
 
-use anyhow::Error;
+use anyhow::{Context, Error};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use axum::{extract::State, response::IntoResponse};
@@ -36,7 +36,6 @@ impl MetricsCache {
 pub struct MetricsRunner {
     metrics_cache: Arc<MetricsCache>,
     registry: Registry,
-    encoder: TextEncoder,
     route_provider: Arc<dyn RouteProvider>,
     // Metrics
     mem_allocated: IntGauge,
@@ -77,7 +76,6 @@ impl MetricsRunner {
         Self {
             metrics_cache,
             registry: registry.clone(),
-            encoder: TextEncoder::new(),
             mem_allocated,
             mem_resident,
             route_provider,
@@ -86,8 +84,18 @@ impl MetricsRunner {
     }
 }
 
+/// Gathers all the metrics in the registry and encodes them in the text format
+pub(super) fn encode(registry: &Registry) -> Result<Bytes, Error> {
+    let metric_families = registry.gather();
+
+    let mut buffer = BytesMut::with_capacity(10 * 1024 * 1024).writer();
+    TextEncoder::new().encode(&metric_families, &mut buffer)?;
+
+    Ok(buffer.into_inner().freeze())
+}
+
 impl MetricsRunner {
-    fn update(&self) -> Result<(), Error> {
+    async fn update(&self) -> Result<(), Error> {
         // Record jemalloc memory usage
         epoch::advance().unwrap();
         self.mem_allocated
@@ -95,17 +103,15 @@ impl MetricsRunner {
         self.mem_resident
             .set(stats::resident::read().unwrap() as i64);
 
-        // Get a snapshot of metrics
-        let metric_families = self.registry.gather();
-
-        // Encode the metrics into the buffer
-        let mut buffer = BytesMut::with_capacity(10 * 1024 * 1024).writer();
-        self.encoder.encode(&metric_families, &mut buffer)?;
+        // Get a snapshot of the metrics & encode it. It's CPU-bound work that grows with
+        // the number of series, so it's done off the async workers.
+        let registry = self.registry.clone();
+        let buffer = tokio::task::spawn_blocking(move || encode(&registry))
+            .await
+            .context("metrics encoding task failed")??;
 
         // Store the new snapshot
-        self.metrics_cache
-            .buffer
-            .store(Arc::new(buffer.into_inner().freeze()));
+        self.metrics_cache.buffer.store(Arc::new(buffer));
 
         // Update API boundary nodes stats
         let stats = self.route_provider.routes_stats();
@@ -124,7 +130,7 @@ impl MetricsRunner {
 impl Run for MetricsRunner {
     async fn run(&self, _: CancellationToken) -> Result<(), Error> {
         let start = Instant::now();
-        if let Err(e) = self.update() {
+        if let Err(e) = self.update().await {
             warn!("Unable to update metrics: {e:#}");
         } else {
             debug!("Metrics updated in {}ms", start.elapsed().as_millis());
