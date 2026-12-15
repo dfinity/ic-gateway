@@ -7,7 +7,7 @@ use axum::{
 };
 use bytes::Bytes;
 use http::{
-    HeaderMap, HeaderName, HeaderValue, StatusCode,
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY,
         CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED, HOST, LAST_MODIFIED, LINK,
@@ -188,6 +188,19 @@ fn strip_unsafe_headers(headers: &mut HeaderMap) {
     strip_leaky_referrer_policy(headers);
 }
 
+/// Removes the headers that mustn't come uncertified (see `strip_unsafe_headers()`) from
+/// a response that was verified with v1. If it answers a preflight (`OPTIONS`), also its
+/// `Access-Control-Allow-Credentials`: the canister's body might be the same for everyone,
+/// but a forged permission would let another origin send credentialed requests that a preflight
+/// guards (e.g. a JSON `POST` that makes an update call on the user's behalf).
+fn strip_v1_headers(headers: &mut HeaderMap, preflight: bool) {
+    strip_unsafe_headers(headers);
+
+    if preflight {
+        headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    }
+}
+
 /// Whether a response is a partial one verified with v1.
 /// v1 certifies only the body, but neither the status code nor `Content-Range`,
 /// so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
@@ -299,6 +312,7 @@ pub async fn handler(
     };
 
     let (mut parts, body) = request.into_parts();
+    let preflight = parts.method == Method::OPTIONS;
 
     let body = buffer_body(body, state.request_max_size, state.body_read_timeout).await;
     let body = match body {
@@ -435,7 +449,7 @@ pub async fn handler(
                 // On certified domains, don't let the uncertified headers of a v1 response
                 // have side effects in the browser
                 if verify && verified_with_v1(&ic_status) {
-                    strip_unsafe_headers(response.headers_mut());
+                    strip_v1_headers(response.headers_mut(), preflight);
                 }
                 response
             }
@@ -747,6 +761,48 @@ mod test {
                 "x-frame-options"
             ]
         );
+    }
+
+    /// A v1 response to a preflight can't let other origins send credentialed requests,
+    /// while one to any other request keeps its CORS headers: its body is the same for everyone
+    #[test]
+    fn test_strip_v1_headers_preflight() {
+        let headers = || {
+            HeaderMap::from_iter([
+                (
+                    http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("https://evil.example"),
+                ),
+                (
+                    http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("POST"),
+                ),
+                (
+                    http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                    HeaderValue::from_static("content-type"),
+                ),
+                (
+                    ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                    HeaderValue::from_static("true"),
+                ),
+                (SET_COOKIE, HeaderValue::from_static("session=evil")),
+            ])
+        };
+
+        let mut preflight = headers();
+        strip_v1_headers(&mut preflight, true);
+        assert!(preflight.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        assert!(preflight.get(SET_COOKIE).is_none());
+        assert!(
+            preflight
+                .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_some()
+        );
+
+        let mut other = headers();
+        strip_v1_headers(&mut other, false);
+        assert_eq!(other.get(ACCESS_CONTROL_ALLOW_CREDENTIALS).unwrap(), "true");
+        assert!(other.get(SET_COOKIE).is_none());
     }
 
     /// The referrer policy is kept unless it sends full URLs to other origins
