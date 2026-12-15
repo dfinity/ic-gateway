@@ -9,9 +9,10 @@ use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     header::{
-        ACCESS_CONTROL_ALLOW_CREDENTIALS, ALT_SVC, CACHE_CONTROL, CONTENT_SECURITY_POLICY,
-        CONTENT_SECURITY_POLICY_REPORT_ONLY, EXPIRES, FORWARDED, HOST, LAST_MODIFIED, LINK,
-        LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE, WWW_AUTHENTICATE,
+        ACCESS_CONTROL_ALLOW_CREDENTIALS, ALT_SVC, CACHE_CONTROL, CONNECTION,
+        CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, ETAG, EXPIRES, FORWARDED,
+        HOST, LAST_MODIFIED, LINK, LOCATION, PROXY_AUTHENTICATE, REFERRER_POLICY, SET_COOKIE,
+        WWW_AUTHENTICATE,
     },
 };
 use ic_bn_lib::{
@@ -48,7 +49,7 @@ pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 /// origin. They're removed from the responses whose headers aren't certified,
 /// see `strip_unsafe_headers()`.
 /// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
-const UNSAFE_HEADERS: [HeaderName; 17] = [
+const UNSAFE_HEADERS: [HeaderName; 18] = [
     // Set cookies on the dapp's origin
     SET_COOKIE,
     hname!("set-cookie2"),
@@ -77,15 +78,20 @@ const UNSAFE_HEADERS: [HeaderName; 17] = [
     // that the browser derives from the age of the last modification
     EXPIRES,
     LAST_MODIFIED,
+    // Have the browser or a cache take a stored body for the one that a later (certified)
+    // response with the same validator stands for
+    ETAG,
 ];
 
 /// Headers that tell the CDNs how to cache the response, taking precedence over `Cache-Control`
 /// (RFC 9213 and vendor-specific ones). They're removed from the responses whose headers aren't
 /// certified, like `Cache-Control` & `Expires`, and from the unverified responses, which no
 /// cache may store.
-const CDN_CACHE_HEADERS: [HeaderName; 3] = [
+const CDN_CACHE_HEADERS: [HeaderName; 5] = [
     hname!("cdn-cache-control"),
     hname!("cloudflare-cdn-cache-control"),
+    hname!("vercel-cdn-cache-control"),
+    hname!("netlify-cdn-cache-control"),
     hname!("surrogate-control"),
 ];
 
@@ -470,8 +476,9 @@ pub async fn handler(
                     headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
                 }
 
-                // Nor may the browser or any downstream cache store it
-                for name in &CDN_CACHE_HEADERS {
+                // Nor may the browser or any downstream cache store it. `Connection` goes too:
+                // a proxy would drop the headers that it lists, e.g. `Cache-Control`.
+                for name in CDN_CACHE_HEADERS.iter().chain([&CONNECTION]) {
                     headers.remove(name);
                 }
                 headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -737,7 +744,10 @@ mod test {
             ("expires", "Thu, 01 Jan 2099 00:00:00 GMT"),
             ("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT"),
             ("cdn-cache-control", "max-age=86400"),
+            ("vercel-cdn-cache-control", "max-age=86400"),
+            ("netlify-cdn-cache-control", "max-age=86400"),
             ("surrogate-control", "max-age=86400"),
+            ("etag", "\"v2\""),
             ("referrer-policy", "no-referrer, unsafe-url"),
             // Kept
             ("content-type", "text/html"),
@@ -953,6 +963,7 @@ mod test {
                         ("Set-Cookie".into(), "session=evil".into()),
                         ("Cache-Control".into(), "public, max-age=31536000".into()),
                         ("CDN-Cache-Control".into(), "max-age=31536000".into()),
+                        ("Connection".into(), "cache-control".into()),
                         (
                             "Access-Control-Allow-Origin".into(),
                             "https://evil.example".into(),
@@ -1032,6 +1043,7 @@ mod test {
                 vec!["no-store"]
             );
             assert!(resp.headers().get("cdn-cache-control").is_none());
+            assert!(resp.headers().get(CONNECTION).is_none());
             assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
         }
 
