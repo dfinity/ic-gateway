@@ -807,7 +807,8 @@ pub struct McpCli {
     #[clap(env, long, default_value = "2", value_parser = RangedU64ValueParser::<usize>::new().range(1..))]
     pub mcp_deploy_max_concurrent: usize,
 
-    /// Maximum size of an uploaded (compressed) MCP deploy archive
+    /// Maximum size of an uploaded (compressed) MCP deploy archive.
+    /// imcp2 caps it at `--mcp-deploy-max-extracted-size`: a larger value is read as that.
     #[clap(env, long, default_value = "128MB", value_parser = parse_size_usize)]
     pub mcp_deploy_max_upload_size: usize,
 
