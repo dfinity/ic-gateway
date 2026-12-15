@@ -1242,6 +1242,18 @@ mod test {
         assert!(html.contains(&format!("href=\"{APPEAL_FORM_URL}\"")));
         // Nowhere else
         assert_eq!(html.matches("kebabstack.com").count(), 3);
+
+        // The form can't navigate the page, nor can the popups it opens, which keep its sandbox
+        let sandbox = html
+            .split("sandbox=\"")
+            .nth(1)
+            .and_then(|x| x.split('"').next())
+            .unwrap();
+        assert!(!sandbox.contains("allow-top-navigation"), "{sandbox}");
+        assert!(
+            !sandbox.contains("allow-popups-to-escape-sandbox"),
+            "{sandbox}"
+        );
     }
 
     /// The appeal form gets the domain & canister id from the request context, so that
