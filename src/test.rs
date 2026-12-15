@@ -295,6 +295,12 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
 
         let headers = match request.url.as_str() {
             "/set-cookie" => vec![("set-cookie", "session=secret")],
+            "/proxy-control" => vec![
+                ("x-accel-redirect", "/internal/secret"),
+                ("x-sendfile", "/etc/passwd"),
+                ("x-lighttpd-send-file", "/etc/passwd"),
+                ("x-accel-buffering", "no"),
+            ],
             "/private" => vec![("cache-control", "private, max-age=60")],
             "/vary" => vec![("vary", "accept-language")],
             "/vary-encoding" => vec![("vary", "Accept-Encoding")],

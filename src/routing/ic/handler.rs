@@ -87,12 +87,26 @@ const UNSAFE_HEADERS: [HeaderName; 18] = [
 /// (RFC 9213 and vendor-specific ones). They're removed from the responses whose headers aren't
 /// certified, like `Cache-Control` & `Expires`, and from the unverified responses, which no
 /// cache may store.
-const CDN_CACHE_HEADERS: [HeaderName; 5] = [
+const CDN_CACHE_HEADERS: [HeaderName; 6] = [
     hname!("cdn-cache-control"),
     hname!("cloudflare-cdn-cache-control"),
     hname!("vercel-cdn-cache-control"),
     hname!("netlify-cdn-cache-control"),
     hname!("surrogate-control"),
+    // NGINX
+    hname!("x-accel-expires"),
+];
+
+/// Headers through which a response tells a reverse proxy in front of the gateway to serve
+/// something else instead (an internal location, a local file). Whoever sends the response,
+/// be it the canister itself, mustn't control the operator's proxy, so they're removed from
+/// every response of a canister, certified or not.
+const PROXY_CONTROL_HEADERS: [HeaderName; 3] = [
+    // NGINX
+    hname!("x-accel-redirect"),
+    // Apache (mod_xsendfile), lighttpd
+    hname!("x-sendfile"),
+    hname!("x-lighttpd-send-file"),
 ];
 
 /// `Referrer-Policy` values that send the page's full URL to other origins
@@ -488,6 +502,10 @@ pub async fn handler(
         }
     };
 
+    for name in &PROXY_CONTROL_HEADERS {
+        response.headers_mut().remove(name);
+    }
+
     // Inject metadata
     response.extensions_mut().insert(ic_status);
     response.extensions_mut().insert(bn_req_meta);
@@ -747,6 +765,7 @@ mod test {
             ("vercel-cdn-cache-control", "max-age=86400"),
             ("netlify-cdn-cache-control", "max-age=86400"),
             ("surrogate-control", "max-age=86400"),
+            ("x-accel-expires", "86400"),
             ("etag", "\"v2\""),
             ("referrer-policy", "no-referrer, unsafe-url"),
             // Kept
@@ -1056,6 +1075,20 @@ mod test {
             resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
             "backend_response_verification"
         );
+    }
+
+    /// No response of a canister, certified or not (here on a domain that doesn't require
+    /// verification), controls a reverse proxy in front of the gateway
+    #[tokio::test]
+    async fn test_router_strips_proxy_control_headers() {
+        let (mut router, host, _) = setup_test_router_with_canister(&[]).await;
+
+        let resp = get(&mut router, &format!("http://{host}/proxy-control"), &[]).await;
+        for name in &PROXY_CONTROL_HEADERS {
+            assert!(resp.headers().get(name).is_none(), "{name}");
+        }
+        // Telling it not to buffer is harmless
+        assert_eq!(resp.headers().get("x-accel-buffering").unwrap(), "no");
     }
 
     /// Fake IC that never answers, like a canister whose upgraded update call never completes
