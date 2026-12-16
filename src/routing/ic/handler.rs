@@ -88,12 +88,14 @@ const UNSAFE_HEADERS: [HeaderName; 18] = [
 /// (RFC 9213 and vendor-specific ones). With `--ic-strip-uncertified-headers` they're removed
 /// from the responses whose headers aren't certified, like `Expires`. They're always removed from
 /// the unverified responses, which no cache may store.
-const CDN_CACHE_HEADERS: [HeaderName; 6] = [
+const CDN_CACHE_HEADERS: [HeaderName; 7] = [
     hname!("cdn-cache-control"),
     hname!("cloudflare-cdn-cache-control"),
     hname!("vercel-cdn-cache-control"),
     hname!("netlify-cdn-cache-control"),
     hname!("surrogate-control"),
+    // Akamai, can override even `no-store` (e.g. `!no-store, max-age=86400`)
+    hname!("edge-control"),
     // NGINX
     hname!("x-accel-expires"),
 ];
@@ -824,6 +826,7 @@ mod test {
             ("vercel-cdn-cache-control", "max-age=86400"),
             ("netlify-cdn-cache-control", "max-age=86400"),
             ("surrogate-control", "max-age=86400"),
+            ("edge-control", "!no-store, max-age=86400"),
             ("x-accel-expires", "86400"),
             ("etag", "\"v2\""),
             ("referrer-policy", "no-referrer, unsafe-url"),
@@ -914,6 +917,10 @@ mod test {
                     hname!("cdn-cache-control"),
                     HeaderValue::from_static("max-age=86400"),
                 ),
+                (
+                    hname!("edge-control"),
+                    HeaderValue::from_static("!no-store, max-age=86400"),
+                ),
                 (CONNECTION, HeaderValue::from_static("cache-control")),
                 (CACHE_CONTROL, HeaderValue::from_static("max-age=86400")),
             ])
@@ -937,6 +944,7 @@ mod test {
             "cdn-cache-control: max-age=86400",
             "connection: cache-control",
             "content-type: text/html",
+            "edge-control: !no-store, max-age=86400",
             "set-cookie: session=evil",
         ];
         let v1 = || status(false, false, Some(1));
