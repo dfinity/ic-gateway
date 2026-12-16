@@ -179,9 +179,14 @@ pub async fn cache_policy_middleware(request: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod test {
-    use axum::{Router, body::to_bytes};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use axum::{Error, Router, body::to_bytes};
     use http::{
-        HeaderMap, HeaderValue,
+        HeaderMap, HeaderValue, Uri,
         header::{
             ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE, COOKIE, ETAG, FORWARDED,
             HOST, IF_RANGE, PROXY_AUTHORIZATION, RANGE, SET_COOKIE, VARY,
@@ -190,7 +195,7 @@ mod test {
     use http_body_util::BodyExt;
     use ic_bn_lib::http::headers::X_FORWARDED_HOST;
     use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
-    use tower::Service;
+    use tower::{Service, ServiceExt};
 
     use axum::middleware::{from_fn, from_fn_with_state};
     use ic_bn_lib::http::cache::{CacheBuilder, CacheBypassReason};
@@ -644,6 +649,187 @@ mod test {
                 );
             }
         }
+    }
+
+    /// Router with the cache in front of a handler that answers `200` with the path & query
+    /// of the request after reading its body, counting the calls & the most that ran at once
+    fn echo_router(status: StatusCode) -> (Router, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let cache = Arc::new(CacheBuilder::new(KeyExtractorCanister).build().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let inflight = Arc::new(AtomicUsize::new(0));
+
+        let (calls_, max_inflight_) = (calls.clone(), max_inflight.clone());
+        let router = Router::new()
+            .fallback(move |uri: Uri, body: Body| {
+                let (calls, max_inflight, inflight) =
+                    (calls_.clone(), max_inflight_.clone(), inflight.clone());
+
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_inflight.fetch_max(now, Ordering::SeqCst);
+
+                    let _ = to_bytes(body, 1024).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    (status, uri.path_and_query().unwrap().to_string())
+                }
+            })
+            .layer(from_fn(cache_policy_middleware))
+            .layer(from_fn_with_state(cache, middleware));
+
+        (router, calls, max_inflight)
+    }
+
+    async fn call_uri(
+        router: &Router,
+        uri: &str,
+        headers: &[(HeaderName, &str)],
+        body: Body,
+    ) -> (CacheStatus, String) {
+        let mut req = Request::builder().uri(uri);
+        for (k, v) in headers {
+            req = req.header(k, *v);
+        }
+
+        let resp = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.extensions().get::<CacheStatus>().cloned().unwrap();
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// A request for a path prefix that carries the rest of another URL in `Range` doesn't
+    /// share the cache entry of that URL. Neither does one with an empty or a repeated `Range`
+    /// share the entry of the same request without it.
+    #[tokio::test]
+    async fn test_cache_key_isnt_aliased_by_range() {
+        let (router, calls, _) = echo_router(StatusCode::OK);
+
+        // The canister ignores the junk `Range` & answers for the prefix
+        let (status, body) = call_uri(
+            &router,
+            "http://foo.example/",
+            &[(RANGE, "main.js?v=1")],
+            Body::empty(),
+        )
+        .await;
+        assert!(matches!(status, CacheStatus::Miss(_)), "{status:?}");
+        assert_eq!(body, "/");
+
+        // ...which isn't served for the URL that the prefix & `Range` spell together
+        let (status, body) = call_uri(
+            &router,
+            "http://foo.example/main.js?v=1",
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert!(matches!(status, CacheStatus::Miss(_)), "{status:?}");
+        assert_eq!(body, "/main.js?v=1");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Empty or repeated `Range` vs. none or a single one
+        let repeated = &[(RANGE, "bytes=0-1"), (RANGE, "bytes=2-3")][..];
+        for (first, second) in [
+            (&[(RANGE, "")][..], &[][..]),
+            (repeated, &[(RANGE, "bytes=0-1")][..]),
+            (repeated, &[][..]),
+        ] {
+            let before = calls.load(Ordering::SeqCst);
+            let uri = format!("http://foo.example/page{before}");
+
+            for headers in [first, second] {
+                let (status, _) = call_uri(&router, &uri, headers, Body::empty()).await;
+                assert!(
+                    matches!(status, CacheStatus::Miss(_)),
+                    "{headers:?}: {status:?}"
+                );
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), before + 2, "{first:?}");
+        }
+    }
+
+    /// A GET with a body bypasses the cache: its response isn't stored, and a client that sends
+    /// the body slowly doesn't hold the lock that the other requests for the URL wait on
+    #[tokio::test]
+    async fn test_get_with_body_bypasses_cache() {
+        let (router, calls, _) = echo_router(StatusCode::OK);
+        let uri = "http://foo.example/body";
+
+        let (status, _) = call_uri(&router, uri, &[], Body::from("foo")).await;
+        assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::RequestBody));
+
+        // Not stored
+        let (status, _) = call_uri(&router, uri, &[], Body::empty()).await;
+        assert!(matches!(status, CacheStatus::Miss(_)), "{status:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // ...nor served from the cache, even when there's an entry for the URL
+        let (status, _) = call_uri(&router, uri, &[], Body::empty()).await;
+        assert!(matches!(status, CacheStatus::Hit(_)), "{status:?}");
+        let (status, _) = call_uri(&router, uri, &[], Body::from("foo")).await;
+        assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::RequestBody));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A body that never arrives doesn't hold up a fresh URL for the others,
+        // which would otherwise wait for the 5s lock timeout
+        let uri = "http://foo.example/stalled";
+        let stalled = tokio::spawn({
+            let router = router.clone();
+            async move {
+                let body = Body::from_stream(futures::stream::pending::<Result<Bytes, Error>>());
+                call_uri(&router, uri, &[], body).await
+            }
+        });
+
+        // Wait for the stalled request to reach the handler, which then waits for the body
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stalled request must reach the handler");
+
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(2),
+            call_uri(&router, uri, &[], Body::empty()),
+        )
+        .await
+        .expect("body-less GET must not wait for the stalled one");
+        assert!(matches!(status, CacheStatus::Miss(_)), "{status:?}");
+        assert_eq!(body, "/stalled");
+        stalled.abort();
+    }
+
+    /// Requests for a URL whose responses are never stored (e.g. non-2xx) stop being passed
+    /// one at a time once that's known, so they don't queue up on the cache lock
+    #[tokio::test]
+    async fn test_uncacheable_responses_arent_serialized() {
+        let (router, calls, max_inflight) = echo_router(StatusCode::NOT_FOUND);
+        let uri = "http://foo.example/missing";
+
+        // The first responses tell that the URL's responses aren't stored
+        for _ in 0..2 {
+            let (status, _) = call_uri(&router, uri, &[], Body::empty()).await;
+            assert_eq!(status, CacheStatus::Bypass(CacheBypassReason::HTTPError));
+        }
+        assert_eq!(max_inflight.load(Ordering::SeqCst), 1);
+
+        let requests = (0..5).map(|_| call_uri(&router, uri, &[], Body::empty()));
+        futures::future::join_all(requests).await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert!(
+            max_inflight.load(Ordering::SeqCst) > 1,
+            "concurrent requests were serialized"
+        );
     }
 
     #[tokio::test]
