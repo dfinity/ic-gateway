@@ -103,7 +103,7 @@ const CDN_CACHE_HEADERS: [HeaderName; 7] = [
 /// Headers through which a response tells a reverse proxy in front of the gateway to serve
 /// something else instead (an internal location, a local file). Whoever sends the response,
 /// be it the canister itself, mustn't control the operator's proxy, so they're removed from
-/// every response of a canister, certified or not.
+/// every response of a canister, certified or not (see `sanitize_headers()`).
 const PROXY_CONTROL_HEADERS: [HeaderName; 3] = [
     // NGINX
     hname!("x-accel-redirect"),
@@ -225,8 +225,12 @@ fn strip_v1_headers(headers: &mut HeaderMap, preflight: bool) {
     }
 }
 
-/// Removes the headers of a response that the canister's certification doesn't cover,
-/// depending on the [`Verdict`] it got:
+/// Removes the headers of a canister's response that the gateway mustn't pass on as they came.
+/// From every response, certified or not: those that control a reverse proxy in front of
+/// the gateway (see [`PROXY_CONTROL_HEADERS`]) and `Connection`, which is hop-by-hop. A proxy
+/// further on would drop the headers that it lists, e.g. `Cache-Control` or those that
+/// the gateway adds afterwards (`Strict-Transport-Security`).
+/// Then, depending on the [`Verdict`] the response got, the ones its certification doesn't cover:
 /// - verified with v1 on a domain that requires verification: the headers with side effects
 ///   (see `strip_v1_headers()`), only if `strip_uncertified` (`--ic-strip-uncertified-headers`)
 /// - unverified query response: the same headers & `Access-Control-Allow-Credentials`,
@@ -241,6 +245,10 @@ fn sanitize_headers(
     strip_uncertified: bool,
     preflight: bool,
 ) {
+    for name in PROXY_CONTROL_HEADERS.iter().chain([&CONNECTION]) {
+        headers.remove(name);
+    }
+
     match verdict {
         Verdict::Serve => {
             // On certified domains, don't let the uncertified headers of a v1 response
@@ -258,9 +266,8 @@ fn sanitize_headers(
                 headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
             }
 
-            // Nor may the browser or any downstream cache store it. `Connection` goes too:
-            // a proxy would drop the headers that it lists, e.g. `Cache-Control`.
-            for name in CDN_CACHE_HEADERS.iter().chain([&CONNECTION]) {
+            // Nor may the browser or any downstream cache store it
+            for name in &CDN_CACHE_HEADERS {
                 headers.remove(name);
             }
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -562,10 +569,6 @@ pub async fn handler(
             response
         }
     };
-
-    for name in &PROXY_CONTROL_HEADERS {
-        response.headers_mut().remove(name);
-    }
 
     // Inject metadata
     response.extensions_mut().insert(ic_status);
@@ -897,7 +900,8 @@ mod test {
     }
 
     /// The uncertified headers with side effects are removed only if asked to
-    /// (`--ic-strip-uncertified-headers`), while an unverified response is never cacheable
+    /// (`--ic-strip-uncertified-headers`), while an unverified response is never cacheable.
+    /// No response keeps `Connection` or controls a reverse proxy in front of the gateway.
     #[test]
     fn test_sanitize_headers() {
         use Verdict::{Serve, ServeUnverified};
@@ -923,6 +927,10 @@ mod test {
                 ),
                 (CONNECTION, HeaderValue::from_static("cache-control")),
                 (CACHE_CONTROL, HeaderValue::from_static("max-age=86400")),
+                (
+                    hname!("x-accel-redirect"),
+                    HeaderValue::from_static("/internal/secret"),
+                ),
             ])
         };
 
@@ -942,7 +950,6 @@ mod test {
             "access-control-allow-credentials: true",
             "cache-control: max-age=86400",
             "cdn-cache-control: max-age=86400",
-            "connection: cache-control",
             "content-type: text/html",
             "edge-control: !no-store, max-age=86400",
             "set-cookie: session=evil",
@@ -960,17 +967,12 @@ mod test {
             [
                 "access-control-allow-credentials: true",
                 "cache-control: max-age=86400",
-                "connection: cache-control",
                 "content-type: text/html",
             ]
         );
         assert_eq!(
             left(Serve, v1(), true, true, true),
-            [
-                "cache-control: max-age=86400",
-                "connection: cache-control",
-                "content-type: text/html",
-            ]
+            ["cache-control: max-age=86400", "content-type: text/html",]
         );
         // v2 certifies the headers, so do the update calls. The raw domains verify nothing.
         for status in [
@@ -1272,13 +1274,14 @@ mod test {
     }
 
     /// No response of a canister, certified or not (here on a domain that doesn't require
-    /// verification), controls a reverse proxy in front of the gateway
+    /// verification), controls a reverse proxy in front of the gateway, nor makes a proxy
+    /// drop the headers that the gateway adds with `Connection`
     #[tokio::test]
     async fn test_router_strips_proxy_control_headers() {
         let (mut router, host, _) = setup_test_router_with_canister(&[]).await;
 
         let resp = get(&mut router, &format!("http://{host}/proxy-control"), &[]).await;
-        for name in &PROXY_CONTROL_HEADERS {
+        for name in PROXY_CONTROL_HEADERS.iter().chain([&CONNECTION]) {
             assert!(resp.headers().get(name).is_none(), "{name}");
         }
         // Telling it not to buffer is harmless

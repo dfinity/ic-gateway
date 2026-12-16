@@ -299,6 +299,7 @@ impl ClientHttp<Full<Bytes>> for CanisterClient {
                 ("x-accel-redirect", "/internal/secret"),
                 ("x-sendfile", "/etc/passwd"),
                 ("x-lighttpd-send-file", "/etc/passwd"),
+                ("connection", "strict-transport-security"),
                 ("x-accel-buffering", "no"),
             ],
             "/private" => vec![("cache-control", "private, max-age=60")],
