@@ -46,8 +46,9 @@ pub const X_COUNTRY_CODE: HeaderName = hname!("x-country-code");
 /// Response headers that make the browser do more than render the body.
 /// v1 certifies only the body, and an unverified response nothing at all, so whoever answers
 /// the query (an API boundary node or a replica) could add these to the response on the dapp's
-/// origin. They're removed from the responses whose headers aren't certified,
-/// see `strip_unsafe_headers()`.
+/// origin. With `--ic-strip-uncertified-headers` they're removed from the responses whose
+/// headers aren't certified, see `strip_unsafe_headers()`. It's opt-in, since dapps that certify
+/// their responses with v1 might depend on them.
 /// The HTTP gateway library already rejects v1 redirects and drops their `Cache-Control`.
 const UNSAFE_HEADERS: [HeaderName; 18] = [
     // Set cookies on the dapp's origin
@@ -84,9 +85,9 @@ const UNSAFE_HEADERS: [HeaderName; 18] = [
 ];
 
 /// Headers that tell the CDNs how to cache the response, taking precedence over `Cache-Control`
-/// (RFC 9213 and vendor-specific ones). They're removed from the responses whose headers aren't
-/// certified, like `Cache-Control` & `Expires`, and from the unverified responses, which no
-/// cache may store.
+/// (RFC 9213 and vendor-specific ones). With `--ic-strip-uncertified-headers` they're removed
+/// from the responses whose headers aren't certified, like `Expires`. They're always removed from
+/// the unverified responses, which no cache may store.
 const CDN_CACHE_HEADERS: [HeaderName; 6] = [
     hname!("cdn-cache-control"),
     hname!("cloudflare-cdn-cache-control"),
@@ -195,6 +196,7 @@ fn verified_with_v1(status: &IcResponseStatus) -> bool {
 /// Removes the headers with side effects in the browser (see [`UNSAFE_HEADERS`]),
 /// the CSP reporting directives and a leaky referrer policy from a response whose headers
 /// aren't certified: one verified with v1 or an unverified query response.
+/// Only done with `--ic-strip-uncertified-headers`, see `sanitize_headers()`.
 /// The headers that can't be removed or sanitized without breaking the dapp
 /// (e.g. `Content-Type`) stay uncertified. Only rejecting such responses protects them:
 /// `--ic-min-response-verification-version 2` for v1, `--ic-reject-unverified-responses`
@@ -218,6 +220,51 @@ fn strip_v1_headers(headers: &mut HeaderMap, preflight: bool) {
 
     if preflight {
         headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    }
+}
+
+/// Removes the headers of a response that the canister's certification doesn't cover,
+/// depending on the [`Verdict`] it got:
+/// - verified with v1 on a domain that requires verification: the headers with side effects
+///   (see `strip_v1_headers()`), only if `strip_uncertified` (`--ic-strip-uncertified-headers`)
+/// - unverified query response: the same headers & `Access-Control-Allow-Credentials`,
+///   only if `strip_uncertified`. Those of an update call reply are certified, even if a part
+///   of its body was fetched with unverified queries afterwards.
+///   Whatever the options, no cache may store an unverified response.
+fn sanitize_headers(
+    headers: &mut HeaderMap,
+    verdict: Verdict,
+    status: &IcResponseStatus,
+    verify: bool,
+    strip_uncertified: bool,
+    preflight: bool,
+) {
+    match verdict {
+        Verdict::Serve => {
+            // On certified domains, don't let the uncertified headers of a v1 response
+            // have side effects in the browser
+            if strip_uncertified && verify && verified_with_v1(status) {
+                strip_v1_headers(headers, preflight);
+            }
+        }
+
+        Verdict::ServeUnverified => {
+            if strip_uncertified && !status.metadata.upgraded_to_update_call {
+                strip_unsafe_headers(headers);
+                // Unlike a certified one, the body might be specific to the user,
+                // so other origins mustn't be allowed to read it with the user's credentials
+                headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+            }
+
+            // Nor may the browser or any downstream cache store it. `Connection` goes too:
+            // a proxy would drop the headers that it lists, e.g. `Cache-Control`.
+            for name in CDN_CACHE_HEADERS.iter().chain([&CONNECTION]) {
+                headers.remove(name);
+            }
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+
+        Verdict::Reject => {}
     }
 }
 
@@ -307,16 +354,43 @@ fn response_verdict(
     }
 }
 
-#[derive(derive_new::new)]
 pub struct HandlerState {
     client: HttpGatewayClient,
     verify_response: bool,
     reject_unverified_responses: bool,
     min_verification_version: u16,
+    /// Whether to remove the uncertified headers with side effects in the browser,
+    /// see `--ic-strip-uncertified-headers`
+    strip_uncertified_headers: bool,
     body_read_timeout: Duration,
     request_max_size: usize,
     /// How long to wait for the HTTP gateway library's response, see `--ic-request-timeout`
     request_timeout: Duration,
+}
+
+impl HandlerState {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        client: HttpGatewayClient,
+        verify_response: bool,
+        reject_unverified_responses: bool,
+        min_verification_version: u16,
+        strip_uncertified_headers: bool,
+        body_read_timeout: Duration,
+        request_max_size: usize,
+        request_timeout: Duration,
+    ) -> Self {
+        Self {
+            client,
+            verify_response,
+            reject_unverified_responses,
+            min_verification_version,
+            strip_uncertified_headers,
+            body_read_timeout,
+            request_max_size,
+            request_timeout,
+        }
+    }
 }
 
 // Main HTTP->IC request handler
@@ -450,55 +524,40 @@ pub async fn handler(
         // Check if an error occured in the HTTP gateway library
         ErrorCause::from(e).into_response()
     } else {
-        match response_verdict(
+        let verdict = response_verdict(
             &ic_status,
             http_status,
             query_after_update,
             verify,
             state.reject_unverified_responses,
             state.min_verification_version,
-        ) {
+        );
+
+        if verdict == Verdict::Reject {
             // Unverified or only partially verified, see `response_verdict()`
-            Verdict::Reject => ErrorCause::Backend(BackendError::ResponseVerification(
+            ErrorCause::Backend(BackendError::ResponseVerification(
                 "response could not be verified".into(),
             ))
-            .into_response(),
+            .into_response()
+        } else {
             // Convert the HTTP gateway library response into an Axum response
-            Verdict::Serve => {
-                let mut response = resp.canister_response.into_response();
-                // On certified domains, don't let the uncertified headers of a v1 response
-                // have side effects in the browser
-                if verify && verified_with_v1(&ic_status) {
-                    strip_v1_headers(response.headers_mut(), preflight);
-                }
-                response
-            }
-            Verdict::ServeUnverified => {
-                let mut response = resp.canister_response.into_response();
+            let mut response = resp.canister_response.into_response();
+            if verdict == Verdict::ServeUnverified {
                 // Keeps it out of the gateway's cache, so that a forged body isn't replayed
                 // to others
                 response.extensions_mut().insert(UnverifiedResponse);
-
-                let headers = response.headers_mut();
-                // Nothing certifies the headers of a query response that wasn't verified.
-                // Those of an update call reply are certified, even if a part of its body
-                // was fetched with unverified queries afterwards.
-                if !ic_status.metadata.upgraded_to_update_call {
-                    strip_unsafe_headers(headers);
-                    // Unlike a certified one, the body might be specific to the user,
-                    // so other origins mustn't be allowed to read it with the user's credentials
-                    headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
-                }
-
-                // Nor may the browser or any downstream cache store it. `Connection` goes too:
-                // a proxy would drop the headers that it lists, e.g. `Cache-Control`.
-                for name in CDN_CACHE_HEADERS.iter().chain([&CONNECTION]) {
-                    headers.remove(name);
-                }
-                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-                response
             }
+
+            sanitize_headers(
+                response.headers_mut(),
+                verdict,
+                &ic_status,
+                verify,
+                state.strip_uncertified_headers,
+                preflight,
+            );
+
+            response
         }
     };
 
@@ -834,6 +893,121 @@ mod test {
         assert!(other.get(SET_COOKIE).is_none());
     }
 
+    /// The uncertified headers with side effects are removed only if asked to
+    /// (`--ic-strip-uncertified-headers`), while an unverified response is never cacheable
+    #[test]
+    fn test_sanitize_headers() {
+        use Verdict::{Serve, ServeUnverified};
+
+        let headers = || {
+            HeaderMap::from_iter([
+                (
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/html"),
+                ),
+                (SET_COOKIE, HeaderValue::from_static("session=evil")),
+                (
+                    ACCESS_CONTROL_ALLOW_CREDENTIALS,
+                    HeaderValue::from_static("true"),
+                ),
+                (
+                    hname!("cdn-cache-control"),
+                    HeaderValue::from_static("max-age=86400"),
+                ),
+                (CONNECTION, HeaderValue::from_static("cache-control")),
+                (CACHE_CONTROL, HeaderValue::from_static("max-age=86400")),
+            ])
+        };
+
+        // The headers left after sanitizing them
+        let left = |verdict, status: IcResponseStatus, verify, strip, preflight| {
+            let mut headers = headers();
+            sanitize_headers(&mut headers, verdict, &status, verify, strip, preflight);
+            let mut left = headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap()))
+                .collect::<Vec<_>>();
+            left.sort_unstable();
+            left
+        };
+
+        let all = [
+            "access-control-allow-credentials: true",
+            "cache-control: max-age=86400",
+            "cdn-cache-control: max-age=86400",
+            "connection: cache-control",
+            "content-type: text/html",
+            "set-cookie: session=evil",
+        ];
+        let v1 = || status(false, false, Some(1));
+
+        // v1 on a certified domain: served as it came by default
+        for preflight in [false, true] {
+            assert_eq!(left(Serve, v1(), true, false, preflight), all);
+        }
+        // ...or without the headers with side effects if asked to (and without the credential
+        // permission when answering a preflight)
+        assert_eq!(
+            left(Serve, v1(), true, true, false),
+            [
+                "access-control-allow-credentials: true",
+                "cache-control: max-age=86400",
+                "connection: cache-control",
+                "content-type: text/html",
+            ]
+        );
+        assert_eq!(
+            left(Serve, v1(), true, true, true),
+            [
+                "cache-control: max-age=86400",
+                "connection: cache-control",
+                "content-type: text/html",
+            ]
+        );
+        // v2 certifies the headers, so do the update calls. The raw domains verify nothing.
+        for status in [
+            status(false, false, Some(2)),
+            status(false, true, None),
+            status(false, false, None),
+        ] {
+            assert_eq!(left(Serve, status, true, true, true), all);
+        }
+        assert_eq!(left(Serve, v1(), false, true, true), all);
+
+        // Unverified query response: never cacheable, and stripped if asked to
+        let unverified = status(true, false, None);
+        assert_eq!(
+            left(ServeUnverified, unverified.clone(), true, false, false),
+            [
+                "access-control-allow-credentials: true",
+                "cache-control: no-store",
+                "content-type: text/html",
+                "set-cookie: session=evil",
+            ]
+        );
+        assert_eq!(
+            left(ServeUnverified, unverified, true, true, false),
+            ["cache-control: no-store", "content-type: text/html"]
+        );
+        // An update call reply with unverified callback chunks has certified headers,
+        // but isn't cacheable either
+        assert_eq!(
+            left(
+                ServeUnverified,
+                status(false, true, None),
+                true,
+                true,
+                false
+            ),
+            [
+                "access-control-allow-credentials: true",
+                "cache-control: no-store",
+                "content-type: text/html",
+                "set-cookie: session=evil",
+            ]
+        );
+    }
+
     /// The referrer policy is kept unless it sends full URLs to other origins
     #[test]
     fn test_strip_leaky_referrer_policy() {
@@ -1026,6 +1200,7 @@ mod test {
     /// A body that the library didn't verify on a domain that requires verification is served
     /// marked with [`UnverifiedResponse`] (which keeps it out of the cache) by default,
     /// and rejected with `--ic-reject-unverified-responses`.
+    /// Its headers with side effects are removed only with `--ic-strip-uncertified-headers`.
     #[tokio::test]
     async fn test_router_unverified_response() {
         let canister = Arc::new(CallbackStreamingCanister);
@@ -1034,36 +1209,47 @@ mod test {
             .collect::<Vec<_>>()
             .concat();
 
-        // The canister's CORS headers are passed on with `--cors-canister-passthrough`
-        let (mut router, host) =
-            setup_test_router_with_verification(canister.clone(), &["--cors-canister-passthrough"])
-                .await;
-        for _ in 0..2 {
-            let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
-            assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
-            // Nothing certifies its headers, so the ones with side effects are removed
-            assert!(resp.headers().get(http::header::SET_COOKIE).is_none());
-            assert_eq!(
-                resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
-                "text/plain"
-            );
-            // ...nor are other origins allowed to read it with the user's credentials
-            assert!(
-                resp.headers()
-                    .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
-                    .is_none()
-            );
-            // ...and no cache may store it
-            assert_eq!(
-                resp.headers()
-                    .get_all(CACHE_CONTROL)
-                    .iter()
-                    .collect::<Vec<_>>(),
-                vec!["no-store"]
-            );
-            assert!(resp.headers().get("cdn-cache-control").is_none());
-            assert!(resp.headers().get(CONNECTION).is_none());
-            assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
+        for strip in [false, true] {
+            // The canister's CORS headers are passed on with `--cors-canister-passthrough`
+            let mut args = vec!["--cors-canister-passthrough"];
+            if strip {
+                args.push("--ic-strip-uncertified-headers");
+            }
+
+            let (mut router, host) =
+                setup_test_router_with_verification(canister.clone(), &args).await;
+            for _ in 0..2 {
+                let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
+                assert!(resp.extensions().get::<UnverifiedResponse>().is_some());
+                assert_eq!(
+                    resp.headers().get(http::header::CONTENT_TYPE).unwrap(),
+                    "text/plain"
+                );
+                // Nothing certifies its headers, so the ones with side effects are removed
+                // if asked to, and other origins aren't allowed to read it with the user's
+                // credentials either
+                assert_eq!(
+                    resp.headers().get(http::header::SET_COOKIE).is_none(),
+                    strip
+                );
+                assert_eq!(
+                    resp.headers()
+                        .get(ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                        .is_none(),
+                    strip
+                );
+                // No cache may store it in any case
+                assert_eq!(
+                    resp.headers()
+                        .get_all(CACHE_CONTROL)
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    vec!["no-store"]
+                );
+                assert!(resp.headers().get("cdn-cache-control").is_none());
+                assert!(resp.headers().get(CONNECTION).is_none());
+                assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
+            }
         }
 
         let (mut router, host) =

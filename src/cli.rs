@@ -259,9 +259,10 @@ pub struct Ic {
     /// Lowest response verification version accepted on certified (non-raw) domains: 1 or 2.
     /// v1 certifies only the body, so whoever answers the query (an API boundary node or
     /// a replica) could serve a genuine body with a status & headers of its own. With 2 such
-    /// responses get a 503 response verification error instead. With 1 they're served, but
-    /// without the headers that have side effects in the browser (e.g. `Set-Cookie`, `Refresh`).
-    /// The others, `Content-Type` included, are still uncertified then: e.g. a text file holding
+    /// responses get a 503 response verification error instead. With 1 they're served with
+    /// their headers as they came, unless `--ic-strip-uncertified-headers` removes the ones that
+    /// have side effects in the browser (e.g. `Set-Cookie`, `Refresh`).
+    /// The others, `Content-Type` included, are uncertified anyway: e.g. a text file holding
     /// HTML could be served as `text/html`. Only 2 rules that out, at the cost of rejecting the
     /// canisters that certify their responses with v1 only. The responses that weren't verified
     /// at all (e.g. legacy callback streaming) are a separate case: they're served the same way
@@ -269,6 +270,23 @@ pub struct Ic {
     /// Has no effect with `--ic-unsafe-disable-response-verification`.
     #[clap(env, long, default_value = "1", value_parser = RangedU64ValueParser::<u16>::new().range(1..=2))]
     pub ic_min_response_verification_version: u16,
+
+    /// Remove the uncertified response headers that have side effects in the browser
+    /// on certified (non-raw) domains: from the responses verified with v1, which certifies only
+    /// the body, and from the unverified ones (see `--ic-reject-unverified-responses`).
+    /// Whoever answers the query (an API boundary node or a replica) could otherwise add them
+    /// to a genuine body. These are the headers that set cookies, navigate, wipe the origin's
+    /// storage, prompt for credentials, preload resources or point the origin's connections
+    /// or reports elsewhere (`Set-Cookie`, `Refresh`, `Location`, `Clear-Site-Data`,
+    /// `WWW-Authenticate`, `Link`, `Alt-Svc`, `Report-To`, `NEL`, etc.), the caching ones
+    /// (`Expires`, `Last-Modified`, `ETag`, `CDN-Cache-Control`, etc.), the reporting directives of
+    /// `Content-Security-Policy` and a `Referrer-Policy` that sends full URLs to other origins.
+    /// The credential permission (`Access-Control-Allow-Credentials`) goes too, from the
+    /// unverified responses and the v1 responses to preflights.
+    /// Off by default, since the canisters that certify their responses with v1 might depend
+    /// on these headers. Has no effect with `--ic-unsafe-disable-response-verification`.
+    #[clap(env, long)]
+    pub ic_strip_uncertified_headers: bool,
 
     /// Maximum time to process an HTTP request to a canister, the update call that its query
     /// might be upgraded to included. The canister decides how long that call takes, so
@@ -787,6 +805,20 @@ mod test {
             Cli::parse_from(["ic-gateway", "--ic-reject-unverified-responses"])
                 .ic
                 .ic_reject_unverified_responses
+        );
+    }
+
+    #[test]
+    fn test_strip_uncertified_headers_is_opt_in() {
+        assert!(
+            !Cli::parse_from(["ic-gateway"])
+                .ic
+                .ic_strip_uncertified_headers
+        );
+        assert!(
+            Cli::parse_from(["ic-gateway", "--ic-strip-uncertified-headers"])
+                .ic
+                .ic_strip_uncertified_headers
         );
     }
 

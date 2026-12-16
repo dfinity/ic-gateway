@@ -81,6 +81,12 @@ pub async fn main(
                 "--ic-min-response-verification-version has no effect since response verification is disabled"
             );
         }
+
+        if cli.ic.ic_strip_uncertified_headers {
+            warn!(
+                "--ic-strip-uncertified-headers has no effect since response verification is disabled"
+            );
+        }
     } else {
         if cli.ic.ic_reject_unverified_responses {
             info!("Unverified responses on certified domains will be rejected");
@@ -88,6 +94,12 @@ pub async fn main(
 
         if cli.ic.ic_min_response_verification_version >= 2 {
             info!("Responses verified with v1 on certified domains will be rejected");
+        }
+
+        if cli.ic.ic_strip_uncertified_headers {
+            info!(
+                "Uncertified headers with side effects will be removed from the responses on certified domains"
+            );
         }
     }
 

@@ -171,6 +171,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         false,
         false,
         1,
+        false,
         Duration::from_secs(60),
         10 * 1024 * 1024,
         Duration::from_secs(60),
