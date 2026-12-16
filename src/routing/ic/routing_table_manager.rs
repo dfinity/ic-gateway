@@ -11,19 +11,20 @@ use anyhow::{Context, Error, anyhow, bail};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use candid::Principal;
+use futures::StreamExt;
 pub use ic_bn_lib::ic_agent::agent::SubnetType;
 use ic_bn_lib::{
     BoolYesNo,
     health::Healthy,
     ic::{AgentExt, CanisterRange, SubnetData},
-    ic_agent::Agent,
+    ic_agent::{Agent, AgentError, agent_error::TransportError},
     tasks::Run,
 };
 use prometheus::{
     IntCounterVec, IntGauge, Registry, register_int_counter_vec_with_registry,
     register_int_gauge_with_registry,
 };
-use tokio::time::interval;
+use tokio::time::{interval, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -34,6 +35,9 @@ const AGGRESSIVE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Minimal fraction of the total subnets that need to succeed to consider
 /// the whole fetch a success.
 const SUCCESS_FRACTION: f64 = 2.0 / 3.0;
+
+/// How many subnets' data to fetch at once
+const FETCH_CONCURRENCY: usize = 80;
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -143,6 +147,8 @@ pub struct RoutingTableManager {
     /// `None` until the first successful fetch
     routing_table: Arc<ArcSwapOption<SubnetsRoutingTable>>,
     interval: Duration,
+    /// Deadline for fetching the data of all subnets in one refresh cycle
+    fetch_timeout: Duration,
     metrics: Metrics,
 }
 
@@ -177,15 +183,23 @@ impl RoutingTableManager {
         agent: Agent,
         root_subnet_id: Principal,
         interval: Duration,
+        fetch_timeout: Duration,
         registry: &Registry,
     ) -> Self {
-        Self::new_with_fetcher(Arc::new(agent), root_subnet_id, interval, registry)
+        Self::new_with_fetcher(
+            Arc::new(agent),
+            root_subnet_id,
+            interval,
+            fetch_timeout,
+            registry,
+        )
     }
 
     fn new_with_fetcher(
         fetcher: Arc<dyn AgentExt + Send + Sync + 'static>,
         root_subnet_id: Principal,
         interval: Duration,
+        fetch_timeout: Duration,
         registry: &Registry,
     ) -> Self {
         assert!(
@@ -199,6 +213,7 @@ impl RoutingTableManager {
             snapshot: Mutex::new(AHashMap::with_capacity(128)),
             routing_table: Arc::new(ArcSwapOption::empty()),
             interval,
+            fetch_timeout,
             metrics: Metrics::new(registry),
         }
     }
@@ -206,13 +221,44 @@ impl RoutingTableManager {
     /// Update the local snapshot with the fresh per-subnet data
     #[allow(clippy::cast_possible_wrap)]
     async fn refresh_snapshot(&self) -> Result<usize, Error> {
-        // Fetch the per-subnet data concurrently
+        // The API boundary nodes are only semi-trusted, and one that never completes its reply
+        // would otherwise stall the refresh (and the routing table along with it) for good.
+        // So the list of subnets and the data of each of them are fetched by a shared deadline.
+        // A subnet whose data doesn't arrive by then counts as failed, like with any other error,
+        // so the others' data can still be published.
         let start = Instant::now();
-        let results = self
-            .subnet_info_fetcher
-            .fetch_all_subnets_data(self.root_subnet_id, Some(80))
-            .await
-            .context("unable to fetch subnets data")?;
+        // A timeout too large to add up is as good as none
+        let now = tokio::time::Instant::now();
+        let deadline = now
+            .checked_add(self.fetch_timeout)
+            .unwrap_or_else(|| now + Duration::from_hours(30 * 365 * 24));
+        // The deadline is shared by the whole cycle, so a fetch may have waited less than that
+        let timed_out = || {
+            AgentError::TransportError(TransportError::Generic(format!(
+                "the refresh cycle's deadline ({}s) passed",
+                self.fetch_timeout.as_secs_f64()
+            )))
+        };
+
+        let subnet_ids = timeout_at(
+            deadline,
+            self.subnet_info_fetcher
+                .fetch_subnet_ids(self.root_subnet_id),
+        )
+        .await
+        .unwrap_or_else(|_| Err(timed_out()))
+        .context("unable to fetch subnet IDs")?;
+
+        let results = futures::stream::iter(subnet_ids)
+            .map(|id| async move {
+                let res = timeout_at(deadline, self.subnet_info_fetcher.fetch_subnet_data(&id))
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out()));
+                (id, res)
+            })
+            .buffer_unordered(FETCH_CONCURRENCY)
+            .collect::<AHashMap<_, _>>()
+            .await;
         let dur = start.elapsed();
         let subnets_count = results.len();
         self.metrics.subnets.set(subnets_count as i64);
@@ -314,7 +360,17 @@ impl Run for RoutingTableManager {
         int.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            match self.update_routing_table().await {
+            // Keep watching the token while the update is in progress
+            let result = tokio::select! {
+                () = token.cancelled() => {
+                    warn!("{self}: Shutting down");
+                    return Ok(());
+                }
+
+                v = self.update_routing_table() => v,
+            };
+
+            match result {
                 Ok(()) => {
                     // We have bootstrapped - switch to the normal polling interval
                     if int.period() != self.interval {
@@ -349,7 +405,10 @@ impl Run for RoutingTableManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        ops::RangeInclusive,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use ahash::AHashSet;
     use ic_bn_lib::{MAINNET_ROOT_SUBNET_ID, ic_agent::AgentError, principal};
@@ -402,32 +461,14 @@ mod tests {
 
     #[async_trait]
     impl AgentExt for TestAgent {
-        // Not used by `RoutingTableManager`, which calls `fetch_all_subnets_data` directly.
+        // Each call gives the subnets of the next refresh cycle
         async fn fetch_subnet_ids(
             &self,
             _root_subnet_id: Principal,
         ) -> Result<AHashSet<Principal>, AgentError> {
-            unimplemented!()
-        }
-
-        // Not used by `RoutingTableManager`, which calls `fetch_all_subnets_data` directly.
-        async fn fetch_subnet_data(
-            &self,
-            _subnet_id: &Principal,
-        ) -> Result<SubnetData, AgentError> {
-            unimplemented!()
-        }
-
-        async fn fetch_all_subnets_data(
-            &self,
-            _root_subnet_id: Principal,
-            _concurrency: Option<usize>,
-        ) -> Result<AHashMap<Principal, Result<SubnetData, AgentError>>, AgentError> {
             let v = self.0.fetch_add(1, Ordering::SeqCst);
 
-            let subnet_ids = if v == 0 {
-                return Err(AgentError::MessageError("foo".into()));
-            } else if v == 1 {
+            Ok(if v == 1 {
                 AHashSet::from_iter([
                     principal!("uqzsh-gqaaa-aaaaq-qaada-cai"),
                     principal!("gjxif-ryaaa-aaaad-ae4ka-cai"),
@@ -449,19 +490,23 @@ mod tests {
                 ])
             } else {
                 return Err(AgentError::MessageError("foo".into()));
-            };
+            })
+        }
 
-            let data = create_data();
-            Ok(subnet_ids
-                .into_iter()
-                .map(|id| {
-                    let res = data
-                        .get(&id)
-                        .cloned()
-                        .ok_or_else(|| AgentError::MessageError("foo".into()));
-                    (id, res)
-                })
-                .collect())
+        async fn fetch_subnet_data(&self, subnet_id: &Principal) -> Result<SubnetData, AgentError> {
+            create_data()
+                .get(subnet_id)
+                .cloned()
+                .ok_or_else(|| AgentError::MessageError("foo".into()))
+        }
+
+        // Not used by `RoutingTableManager`
+        async fn fetch_all_subnets_data(
+            &self,
+            _root_subnet_id: Principal,
+            _concurrency: Option<usize>,
+        ) -> Result<AHashMap<Principal, Result<SubnetData, AgentError>>, AgentError> {
+            unimplemented!()
         }
     }
 
@@ -533,6 +578,7 @@ mod tests {
             Arc::new(fetcher),
             MAINNET_ROOT_SUBNET_ID,
             Duration::MAX,
+            Duration::from_secs(10),
             &Registry::new(),
         );
 
@@ -668,5 +714,213 @@ mod tests {
         }
 
         drop(snap);
+    }
+
+    /// What [`StallingAgent`] never completes
+    #[derive(Clone, Copy)]
+    enum Stall {
+        /// The fetch of the subnet list
+        SubnetIds,
+        /// The fetch of the data of one of the subnets
+        SubnetData,
+    }
+
+    /// Fetcher of which the given refresh cycles (counted from 1) never complete a fetch,
+    /// like an API boundary node that never finishes its reply
+    struct StallingAgent {
+        stall: Stall,
+        cycles: RangeInclusive<usize>,
+        calls: AtomicUsize,
+    }
+
+    impl StallingAgent {
+        fn new(stall: Stall, cycles: RangeInclusive<usize>) -> Self {
+            Self {
+                stall,
+                cycles,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn stalls(&self) -> bool {
+            // One `fetch_subnet_ids` call per cycle
+            self.cycles.contains(&self.calls.load(Ordering::SeqCst))
+        }
+    }
+
+    #[async_trait]
+    impl AgentExt for StallingAgent {
+        async fn fetch_subnet_ids(
+            &self,
+            _root_subnet_id: Principal,
+        ) -> Result<AHashSet<Principal>, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if matches!(self.stall, Stall::SubnetIds) && self.stalls() {
+                std::future::pending::<()>().await;
+            }
+
+            Ok(create_data().into_keys().collect())
+        }
+
+        async fn fetch_subnet_data(&self, subnet_id: &Principal) -> Result<SubnetData, AgentError> {
+            if matches!(self.stall, Stall::SubnetData)
+                && self.stalls()
+                && *subnet_id == principal!("uqzsh-gqaaa-aaaaq-qaada-cai")
+            {
+                std::future::pending::<()>().await;
+            }
+
+            Ok(create_data().remove(subnet_id).unwrap())
+        }
+
+        async fn fetch_all_subnets_data(
+            &self,
+            _root_subnet_id: Principal,
+            _concurrency: Option<usize>,
+        ) -> Result<AHashMap<Principal, Result<SubnetData, AgentError>>, AgentError> {
+            unimplemented!()
+        }
+    }
+
+    fn stalling_manager(stall: Stall, cycles: RangeInclusive<usize>) -> RoutingTableManager {
+        RoutingTableManager::new_with_fetcher(
+            Arc::new(StallingAgent::new(stall, cycles)),
+            MAINNET_ROOT_SUBNET_ID,
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+            &Registry::new(),
+        )
+    }
+
+    /// A fetch of the subnet list that never completes fails the update at the deadline,
+    /// and the next one publishes the table
+    #[tokio::test]
+    async fn test_routing_table_manager_fetch_timeout() {
+        let manager = stalling_manager(Stall::SubnetIds, 1..=1);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), manager.update_routing_table())
+            .await
+            .expect("the update must end at its deadline");
+        assert!(res.is_err());
+        assert!(!manager.healthy());
+
+        manager.update_routing_table().await.unwrap();
+        assert!(manager.healthy());
+        assert_eq!(
+            manager.lookup_subnet_type(&Principal::from_slice(&[0x30])),
+            Some(SubnetType::System)
+        );
+    }
+
+    /// Number of fetches of the subnet's data that succeeded (or not)
+    fn data_fetches(manager: &RoutingTableManager, subnet: &str, ok: bool) -> u64 {
+        manager
+            .metrics
+            .data_fetches
+            .with_label_values(&[subnet, ok.yesno()])
+            .get()
+    }
+
+    const STALLED: &str = "uqzsh-gqaaa-aaaaq-qaada-cai";
+
+    /// A subnet whose data doesn't arrive by the deadline fails alone: the data of the others
+    /// is still published, and the subnet's is added once it arrives
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_routing_table_manager_subnet_fetch_timeout() {
+        let manager = stalling_manager(Stall::SubnetData, 1..=1);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), manager.update_routing_table())
+            .await
+            .expect("the update must end at its deadline");
+        // 2 of the 3 subnets is enough to publish the table
+        res.unwrap();
+        assert!(manager.healthy());
+        // The timed out subnet still counts among the listed ones, as a failed fetch
+        assert_eq!(manager.metrics.subnets.get(), 3);
+        assert_eq!(data_fetches(&manager, STALLED, false), 1);
+        assert_eq!(data_fetches(&manager, STALLED, true), 0);
+        assert_eq!(manager.snapshot.lock().unwrap().len(), 2);
+        assert!(
+            !manager
+                .snapshot
+                .lock()
+                .unwrap()
+                .contains_key(&principal!("uqzsh-gqaaa-aaaaq-qaada-cai"))
+        );
+
+        manager.update_routing_table().await.unwrap();
+        assert_eq!(manager.snapshot.lock().unwrap().len(), 3);
+        assert_eq!(data_fetches(&manager, STALLED, true), 1);
+    }
+
+    /// A subnet whose data doesn't arrive by the deadline keeps the data from earlier cycles
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_routing_table_manager_subnet_fetch_timeout_keeps_data() {
+        let manager = stalling_manager(Stall::SubnetData, 2..=2);
+        let stalled = Principal::from_text(STALLED).unwrap();
+
+        manager.update_routing_table().await.unwrap();
+        assert_eq!(manager.snapshot.lock().unwrap().len(), 3);
+
+        tokio::time::timeout(Duration::from_secs(5), manager.update_routing_table())
+            .await
+            .expect("the update must end at its deadline")
+            .unwrap();
+        assert_eq!(manager.metrics.subnets.get(), 3);
+        assert_eq!(data_fetches(&manager, STALLED, false), 1);
+        assert_eq!(
+            manager.snapshot.lock().unwrap().get(&stalled),
+            create_data().get(&stalled)
+        );
+    }
+
+    /// The loop keeps refreshing after a stalled fetch, and stops on cancellation
+    /// even while a fetch is in progress
+    #[tokio::test]
+    async fn test_routing_table_manager_run() {
+        let manager = Arc::new(stalling_manager(Stall::SubnetIds, 1..=2));
+        let token = CancellationToken::new();
+        let task = tokio::spawn({
+            let (manager, token) = (manager.clone(), token.clone());
+            async move { manager.run(token).await }
+        });
+
+        // Bootstraps despite the first fetches stalling (polled every 1s then)
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.healthy() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the routing table must be published");
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Cancelled while stuck in a fetch that never completes
+        let manager = Arc::new(RoutingTableManager::new_with_fetcher(
+            Arc::new(StallingAgent::new(Stall::SubnetIds, 1..=usize::MAX)),
+            MAINNET_ROOT_SUBNET_ID,
+            Duration::from_millis(10),
+            Duration::MAX,
+            &Registry::new(),
+        ));
+        let token = CancellationToken::new();
+        let task = tokio::spawn({
+            let (manager, token) = (manager.clone(), token.clone());
+            async move { manager.run(token).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the loop must stop while a fetch is in progress")
+            .unwrap()
+            .unwrap();
     }
 }
