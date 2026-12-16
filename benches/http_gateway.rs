@@ -170,6 +170,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         client,
         false,
         false,
+        10 * 1024 * 1024,
         1,
         false,
         Duration::from_secs(60),

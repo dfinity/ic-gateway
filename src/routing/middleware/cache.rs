@@ -194,7 +194,7 @@ mod test {
     };
     use http_body_util::BodyExt;
     use ic_bn_lib::http::headers::X_FORWARDED_HOST;
-    use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
+    use ic_http_gateway_protocol::{HttpGatewayResponseMetadata, StreamingCallbackCount};
     use tower::{Service, ServiceExt};
 
     use axum::middleware::{from_fn, from_fn_with_state};
@@ -597,7 +597,7 @@ mod test {
             // Raw domains, or a certified update call response
             (None, false, false, true),
             (None, true, false, true),
-            // E.g. an update call response completed with unverified callback queries
+            // E.g. an update call response whose body is streamed with unverified callback queries
             (None, true, true, false),
         ];
 
@@ -611,6 +611,8 @@ mod test {
                     metadata: HttpGatewayResponseMetadata {
                         upgraded_to_update_call: upgraded,
                         response_verification_version: version,
+                        streamed_with_unverified_callbacks: false,
+                        streaming_callbacks: StreamingCallbackCount::default(),
                         internal_error: None,
                     },
                 });

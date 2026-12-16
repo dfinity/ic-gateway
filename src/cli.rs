@@ -248,13 +248,27 @@ pub struct Ic {
     pub ic_unsafe_disable_response_verification: bool,
 
     /// Reject responses on certified (non-raw) domains that the HTTP gateway library returned
-    /// without verifying them, i.e. bodies streamed with the legacy callback strategy beyond
-    /// its verified budget or callback chunks following an update call.
-    /// They get a 503 response verification error instead. By default such responses are served.
+    /// without verifying them, i.e. bodies streamed with the legacy callback strategy that don't
+    /// end within `--ic-max-verified-streamed-body-size` or callback chunks following an update
+    /// call (they're uncertified queries).
+    /// They get a 503 response verification error instead. By default such responses are served
+    /// as unverified responses, i.e. with `Cache-Control: no-store`, never cached and, with
+    /// `--ic-strip-uncertified-headers`, without the headers that have side effects.
     /// Partial responses verified with v1 are rejected regardless of this option.
     /// Has no effect with `--ic-unsafe-disable-response-verification`.
     #[clap(env, long)]
     pub ic_reject_unverified_responses: bool,
+
+    /// Largest body of a response streamed with the legacy callback strategy that is verified on
+    /// certified (non-raw) domains. Longer ones are streamed without verification, see
+    /// `--ic-reject-unverified-responses`.
+    /// The body is collected before the response is served: up to this many bytes, plus one
+    /// streamed chunk (see `--ic-response-max-size`), are held in memory for each such response,
+    /// and verifying them takes a copy.
+    /// The default takes the bodies that the HTTP gateway library verified before it had this
+    /// limit (the first chunk and 4 more), e.g. 5 chunks of the asset canister (1.9MB each).
+    #[clap(env, long, default_value = "10MB", value_parser = parse_size_usize)]
+    pub ic_max_verified_streamed_body_size: usize,
 
     /// Lowest response verification version accepted on certified (non-raw) domains: 1 or 2.
     /// v1 certifies only the body, so whoever answers the query (an API boundary node or
@@ -872,6 +886,23 @@ mod test {
                 .ic
                 .ic_reject_unverified_responses
         );
+    }
+
+    #[test]
+    fn test_max_verified_streamed_body_size() {
+        let parse = |args: &[&str]| {
+            Cli::parse_from(std::iter::once(&"ic-gateway").chain(args))
+                .ic
+                .ic_max_verified_streamed_body_size
+        };
+
+        // Binary units, so the default is 10 MiB
+        assert_eq!(parse(&[]), 10 * 1024 * 1024);
+        assert_eq!(
+            parse(&["--ic-max-verified-streamed-body-size", "8MB"]),
+            8 * 1024 * 1024
+        );
+        assert_eq!(parse(&["--ic-max-verified-streamed-body-size", "123"]), 123);
     }
 
     #[test]

@@ -326,11 +326,25 @@ impl From<HttpGatewayError> for ErrorCause {
                     }
                     _ => Self::Backend(BackendError::Other(ae.to_string())),
                 },
+                AgentError::InvalidHttpResponse(x) if rejected_as_unverifiable(x) => {
+                    Self::Backend(BackendError::ResponseVerification(ae.to_string()))
+                }
                 _ => Self::Backend(BackendError::HttpGateway(ae.to_string())),
             },
             _ => Self::Backend(BackendError::HttpGateway(v.to_string())),
         }
     }
+}
+
+/// Whether the HTTP gateway library rejected the response since it couldn't verify it, judging
+/// by the message of its `AgentError::InvalidHttpResponse`: the library tells these apart from
+/// the other invalid responses only in the message, which mentions verification.
+/// That's a 206 response to a request without `Range` whose `Content-Range` isn't covered by
+/// its verification (e.g. one verified with v1), so it can't be stitched with the other chunks.
+/// Should the library's wording change, these would be reported as `HttpGateway` errors:
+/// their error cause and page would differ, but they'd still be rejected.
+fn rejected_as_unverifiable(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("verif")
 }
 
 impl From<anyhow::Error> for ErrorCause {
@@ -932,6 +946,38 @@ mod test {
             ErrorCause::from(http_gw_error),
             ErrorCause::Backend(BackendError::Other(ae.to_string()))
         );
+
+        // The responses that the HTTP gateway library rejected since it couldn't verify them
+        // are verification errors, the other invalid ones aren't. The messages are those of
+        // ic-http-gateway-protocol.
+        let invalid_response = |msg: &str| {
+            let ae = Arc::new(AgentError::InvalidHttpResponse(msg.into()));
+            (
+                ErrorCause::from(HttpGatewayError::AgentError(ae.clone())),
+                ae.to_string(),
+            )
+        };
+        let (cause, details) = invalid_response(
+            "missing Content-Range header in 206 response, or it is not covered by response \
+             verification",
+        );
+        assert_eq!(
+            cause,
+            ErrorCause::Backend(BackendError::ResponseVerification(details))
+        );
+        for msg in [
+            "Streaming callback canister aaaaa-aa does not match the requested canister \
+             2vxsx-fae",
+            "unexpected StreamingStrategy in 206 response",
+            "Invalid Content-Range header 'foo'",
+        ] {
+            let (cause, details) = invalid_response(msg);
+            assert_eq!(
+                cause,
+                ErrorCause::Backend(BackendError::HttpGateway(details)),
+                "{msg}"
+            );
+        }
 
         // Test alternate errors
         let context = RefCell::new(ErrorContext {
