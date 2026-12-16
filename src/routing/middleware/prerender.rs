@@ -1,5 +1,6 @@
 use std::{str::FromStr, sync::Arc, time::Duration};
 
+use anyhow::{Error, anyhow, bail};
 use axum::{
     Extension,
     extract::{OriginalUri, Request, State},
@@ -12,7 +13,7 @@ use fqdn::{FQDN, Fqdn};
 use http::{
     HeaderName, HeaderValue, Method, Uri,
     header::{CONNECTION, CONTENT_ENCODING, SERVER, TRANSFER_ENCODING, USER_AGENT},
-    uri::Authority,
+    uri::PathAndQuery,
 };
 use http_body_util::Full;
 use ic_bn_lib::{
@@ -23,12 +24,9 @@ use ic_bn_lib::{
 };
 use tokio::time::timeout;
 use tracing::info;
+use url::Url;
 
-use crate::routing::{
-    RequestCtx,
-    error_cause::{ClientError, ErrorCause},
-    middleware::is_bot::IsBot,
-};
+use crate::routing::{RequestCtx, middleware::is_bot::IsBot};
 
 const HEADER_SECRET: HeaderName = hname!("x-worker-secret");
 const HEADER_X_PRE_RENDERED: HeaderName = hname!("x-pre-rendered");
@@ -109,6 +107,14 @@ impl PrerenderState {
             return false;
         }
 
+        // The renderer gets the path appended to the authority, so it must start with `/`,
+        // otherwise it could make the authority a part of another host (e.g. `@evil.example`).
+        // The `http` crate rejects most of such paths already, but e.g. the asterisk-form `*`
+        // gets here.
+        if !uri.path().starts_with('/') {
+            return false;
+        }
+
         if is_static_asset(uri.path()) {
             return false;
         }
@@ -150,20 +156,35 @@ impl PrerenderState {
             .any(|x| ctx.authority.depth() <= (x.depth() + 1) && ctx.authority.is_subdomain_of(x))
     }
 
-    /// Encodes the URI to be usable as a query parameter and attaches it to the render URI
-    fn create_renderer_uri(
-        &self,
-        original_uri: Uri,
-        authority: &Fqdn,
-    ) -> Result<Uri, anyhow::Error> {
-        // Inject authority into URI since it's missing in Axum
-        let mut parts = original_uri.into_parts();
-        let authority = Authority::from_maybe_shared(Bytes::from(authority.to_string()))?;
-        parts.authority = Some(authority);
-        let original_uri = Uri::from_parts(parts)?.to_string();
+    /// Builds the URL of the page to render from the validated authority and the path & query
+    /// of the request, encodes it to be usable as a query parameter and attaches it to the
+    /// render URI.
+    ///
+    /// The scheme is always `https`, whatever the client sent (or didn't, in an origin-form
+    /// HTTP/1.1 request). The renderer is sent the gateway's secret, so the URL is checked to
+    /// point to the validated host and nothing else.
+    fn create_renderer_uri(&self, original_uri: &Uri, authority: &Fqdn) -> Result<Uri, Error> {
+        let path_and_query = original_uri
+            .path_and_query()
+            .map_or("/", PathAndQuery::as_str);
+        if !path_and_query.starts_with('/') {
+            bail!("path doesn't start with '/'");
+        }
 
-        let original_uri_encoded = urlencoding::encode(&original_uri);
-        let renderer_uri = Uri::from_str(&format!("{}?url={original_uri_encoded}", self.url))?;
+        let authority = authority.to_string();
+        let url = format!("https://{authority}{path_and_query}");
+
+        let parsed = Url::parse(&url)?;
+        if parsed.host_str() != Some(authority.as_str())
+            || parsed.port().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(anyhow!("URL doesn't point to the authority"));
+        }
+
+        let url_encoded = urlencoding::encode(&url);
+        let renderer_uri = Uri::from_str(&format!("{}?url={url_encoded}", self.url))?;
 
         Ok(renderer_uri)
     }
@@ -215,16 +236,21 @@ pub async fn middleware(
     OriginalUri(uri): OriginalUri,
     request: Request,
     next: Next,
-) -> Result<Response, ErrorCause> {
+) -> Response {
     if !state.should_render(&uri, &request) {
-        return Ok(next.run(request).await);
+        return next.run(request).await;
     }
 
-    // Prepare the request to send to the renderer
+    // Prepare the request to send to the renderer.
+    // If there's no safe URL to render, the request is just passed on.
+    let renderer_uri = match state.create_renderer_uri(&uri, &ctx.authority) {
+        Ok(v) => v,
+        Err(e) => {
+            info!("{uri}: not pre-rendering: {e:#}");
+            return next.run(request).await;
+        }
+    };
     let mut render_request = Request::new(Full::new(Bytes::new()));
-    let renderer_uri = state
-        .create_renderer_uri(uri, &ctx.authority)
-        .map_err(|e| ErrorCause::Client(ClientError::MalformedRequest(e.to_string())))?;
     *render_request.uri_mut() = renderer_uri;
     *render_request.method_mut() = Method::GET;
     render_request
@@ -235,7 +261,7 @@ pub async fn middleware(
     }
 
     // Execute the render request
-    Ok(state.render_request(render_request, request, next).await)
+    state.render_request(render_request, request, next).await
 }
 
 #[cfg(test)]
@@ -429,22 +455,48 @@ mod tests {
         assert_eq!(
             state
                 .create_renderer_uri(
-                    Uri::from_static("https://foo/bar/baz?q=1"),
+                    &Uri::from_static("https://foo/bar/baz?q=1"),
                     &fqdn!("foo.caffeine.xyz")
                 )
                 .unwrap(),
             "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Ffoo.caffeine.xyz%2Fbar%2Fbaz%3Fq%3D1"
         );
 
-        assert_eq!(
-            state
-                .create_renderer_uri(
-                    Uri::from_static("http://foo/bar/baz?q=1"),
-                    &fqdn!("foo.caffeine.abc")
-                )
-                .unwrap(),
-            "https://prerenderer.caffeine.tech/render?url=http%3A%2F%2Ffoo.caffeine.abc%2Fbar%2Fbaz%3Fq%3D1"
-        );
+        // The scheme is always https, also when the request has another one or none
+        // (origin-form HTTP/1.1), and the authority is always the validated one
+        for uri in [
+            "http://foo/bar/baz?q=1",
+            "ftp://evil.example/bar/baz?q=1",
+            "/bar/baz?q=1",
+        ] {
+            assert_eq!(
+                state
+                    .create_renderer_uri(&Uri::from_str(uri).unwrap(), &fqdn!("foo.caffeine.abc"))
+                    .unwrap(),
+                "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Ffoo.caffeine.abc%2Fbar%2Fbaz%3Fq%3D1",
+                "{uri}"
+            );
+        }
+
+        // Only a path that starts with `/` keeps the authority as the host
+        for path in ["*", "?q=1"] {
+            let mut parts = http::uri::Parts::default();
+            parts.path_and_query = Some(PathAndQuery::from_static(path));
+            let uri = Uri::from_parts(parts).unwrap();
+
+            assert!(
+                state
+                    .create_renderer_uri(&uri, &fqdn!("foo.caffeine.xyz"))
+                    .is_err(),
+                "{path}"
+            );
+        }
+
+        // The `http` crate doesn't even let a path that would make the authority a part of
+        // another host (as user-info, a label or with a port) into a URI
+        for path in ["@evil.example/x", ".evil.example/x", ":1234/x"] {
+            assert!(PathAndQuery::from_maybe_shared(path).is_err(), "{path}");
+        }
     }
 
     #[derive(Debug)]
@@ -616,5 +668,95 @@ mod tests {
             String::from_utf8_lossy(body.collect().await.unwrap().to_bytes().as_ref()),
             "direct"
         );
+    }
+
+    /// Renderer that records the URIs it was called with
+    #[derive(Debug, Default)]
+    struct RecordingRenderer(std::sync::Mutex<Vec<Uri>>);
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for RecordingRenderer {
+        async fn execute(&self, req: Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            self.0.lock().unwrap().push(req.uri().clone());
+            Ok("pre-rendered".into_response())
+        }
+    }
+
+    async fn body_string(resp: Response) -> String {
+        String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into()
+    }
+
+    /// An origin-form request (without scheme & authority in the URI, as in HTTP/1.1)
+    /// is pre-rendered with the https URL of its host, instead of failing
+    #[tokio::test]
+    async fn test_prerender_middleware_origin_form() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let mut req = Request::new(Body::empty());
+        *req.uri_mut() = Uri::from_static("/foo?a=b");
+        req.headers_mut()
+            .insert(http::header::HOST, hval!("caffeine.xyz"));
+        req.headers_mut()
+            .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "pre-rendered");
+        assert_eq!(
+            renderer.0.lock().unwrap().clone(),
+            vec![Uri::from_static(
+                "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Fcaffeine.xyz%2Ffoo%3Fa%3Db"
+            )]
+        );
+    }
+
+    /// The renderer is always given an https URL, whatever scheme the client sent
+    /// (e.g. in the HTTP/2 `:scheme`)
+    #[tokio::test]
+    async fn test_prerender_middleware_client_scheme() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        for uri in ["http://caffeine.xyz/foo", "ftp://caffeine.xyz/foo"] {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::from_static(uri);
+            req.headers_mut()
+                .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(body_string(resp).await, "pre-rendered", "{uri}");
+        }
+
+        let expected = Uri::from_static(
+            "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Fcaffeine.xyz%2Ffoo",
+        );
+        assert_eq!(
+            renderer.0.lock().unwrap().clone(),
+            vec![expected.clone(), expected]
+        );
+    }
+
+    /// A request that passes `should_render()` but has no safe URL to render
+    /// (a query-only path, which reads as `/`) is passed on as usual instead of failing
+    #[tokio::test]
+    async fn test_prerender_middleware_no_renderer_url() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let mut parts = Uri::from_static("https://caffeine.xyz/").into_parts();
+        parts.path_and_query = Some(PathAndQuery::from_static("?q=1"));
+        let uri = Uri::from_parts(parts).unwrap();
+        assert_eq!(uri.path(), "/");
+
+        let mut req = Request::new(Body::empty());
+        *req.uri_mut() = uri;
+        req.headers_mut()
+            .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_string(resp).await, "direct");
+        assert!(renderer.0.lock().unwrap().is_empty());
     }
 }

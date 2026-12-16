@@ -43,7 +43,9 @@ use ic_bn_lib::{
 use prometheus::Registry;
 use strum::Display;
 use tokio_util::sync::CancellationToken;
-use tower::{ServiceBuilder, ServiceExt, limit::ConcurrencyLimitLayer, util::MapResponseLayer};
+use tower::{
+    ServiceBuilder, ServiceExt, limit::GlobalConcurrencyLimitLayer, util::MapResponseLayer,
+};
 use tracing::warn;
 use tracing_subscriber::{EnvFilter, reload::Handle};
 
@@ -283,11 +285,14 @@ pub async fn setup_router(
     ));
     let metrics_mw = from_fn_with_state(metrics_state, metrics::middleware);
 
-    // Concurrency
+    // Concurrency.
+    // `Router::layer()` applies the layer to each route separately, and `ConcurrencyLimitLayer`
+    // would create a semaphore for each of them, multiplying the limit by the number of routes.
+    // This one shares a single semaphore between all of them.
     let concurrency_limit_mw = option_layer(
         cli.load
             .load_max_concurrency
-            .map(ConcurrencyLimitLayer::new),
+            .map(GlobalConcurrencyLimitLayer::new),
     );
 
     // Load shedders
@@ -1496,6 +1501,63 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Upstream client that takes a while to answer and records how many requests it had at once
+    #[derive(Debug, Default)]
+    struct SlowClient {
+        inflight: std::sync::atomic::AtomicUsize,
+        max_inflight: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ic_bn_lib::http::ClientHttp<http_body_util::Full<bytes::Bytes>> for SlowClient {
+        async fn execute(
+            &self,
+            _req: Request<http_body_util::Full<bytes::Bytes>>,
+        ) -> Result<axum::response::Response, ic_bn_lib::http::Error> {
+            use std::sync::atomic::Ordering;
+
+            let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_inflight.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+
+            Ok(crate::test::generate_response(16))
+        }
+    }
+
+    /// `--load-max-concurrency` limits the requests in progress across all routes,
+    /// not on each of them
+    #[tokio::test]
+    async fn test_router_concurrency_limit_is_global() {
+        use std::sync::atomic::Ordering;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let client = Arc::new(SlowClient::default());
+        let mut tasks = TaskManager::new();
+        let (router, domains) = crate::test::setup_test_router_with_http_client(
+            &mut tasks,
+            client.clone(),
+            &["--load-max-concurrency", "1"],
+        )
+        .await;
+
+        // The HTTP->IC fallback, an IC API route & another API version's route
+        let requests = [
+            plain_request(Method::GET, &domains[0], "/"),
+            plain_request(Method::GET, "ic0.app", "/api/v2/status"),
+            plain_request(Method::POST, "ic0.app", "/api/v3/canister/aaaaa-aa/query"),
+        ];
+        let responses =
+            futures::future::join_all(requests.into_iter().map(|req| router.clone().oneshot(req)))
+                .await;
+
+        for resp in responses {
+            assert_eq!(resp.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(client.max_inflight.load(Ordering::SeqCst), 1);
     }
 
     /// The service headers that `ic-boundary` sets must never reach the client,
