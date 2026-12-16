@@ -205,8 +205,8 @@ pub struct HttpMetrics {
     pub duration_full: HistogramVec,
     pub request_size: HistogramVec,
     pub response_size: HistogramVec,
-    /// Requests recorded under the overflow labels, see [`LabelSets`],
-    /// by the metrics that they were (`http_total` or the histograms)
+    /// Requests recorded under the overflow labels (see [`LabelSets`]), broken down by the
+    /// metric family that ran out of room for their label set: `http_total` or the histograms
     pub labels_overflow: IntCounterVec,
     /// Label sets of `http_total`
     label_sets: Arc<LabelSets>,
