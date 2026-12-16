@@ -1,9 +1,11 @@
 pub mod runner;
 
 use std::{
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
+
+use ahash::{AHashSet, RandomState};
 
 use axum::{
     Router,
@@ -79,6 +81,96 @@ fn status_label(status: &http::StatusCode) -> &str {
     }
 }
 
+/// Returns a bounded label value for the response verification version
+const fn verification_version_label(version: Option<u16>) -> &'static str {
+    match version {
+        None => "none",
+        Some(1) => "1",
+        Some(2) => "2",
+        Some(_) => "other",
+    }
+}
+
+/// Labels of the per-request counter
+const LABELS_HTTP: &[&str] = &[
+    "tls",
+    "method",
+    "http",
+    "status",
+    "error",
+    "cache_status",
+    "cache_bypass_reason",
+    "response_verification_version",
+    "upstream",
+];
+
+/// Number of the leading [`LABELS_HTTP`] that the per-request histograms have.
+/// Each histogram child is a dozen series, so they leave out the labels that multiply
+/// their number the most: the cache bypass reason, the verification version and above all
+/// the API boundary node (`upstream`). The HTTP client records the latency of each node
+/// (`http_client_request_duration_sec`).
+const LABELS_HTTP_HISTOGRAM: usize = 6;
+
+/// Value of the labels of the requests that [`LabelSets`] doesn't admit, but the status
+const LABEL_OVERFLOW: &str = "overflow";
+
+/// Index of the status in [`LABELS_HTTP`], which the overflow labels keep.
+/// It takes a few bounded values (see `status_label()`), and the error rates stay visible.
+const LABEL_STATUS: usize = 3;
+// The histograms have it too
+const _: () = assert!(LABEL_STATUS < LABELS_HTTP_HISTOGRAM);
+
+/// Caps the number of distinct label sets of the per-request metrics.
+///
+/// Clients and canisters choose most of the label values (e.g. the method or the status),
+/// and the metrics' children are never removed, so otherwise they could make the gateway keep
+/// an ever growing number of series, and spend ever more time encoding them.
+/// Once the cap is reached, the requests with a label set that isn't known yet are recorded
+/// with all labels but the status set to [`LABEL_OVERFLOW`] instead. That's at most one more
+/// label set for each value of the status.
+struct LabelSets {
+    /// Hashes of the admitted label sets
+    seen: RwLock<AHashSet<u64>>,
+    hasher: RandomState,
+    max: usize,
+}
+
+impl LabelSets {
+    fn new(max: usize) -> Self {
+        Self {
+            seen: RwLock::new(AHashSet::new()),
+            hasher: RandomState::new(),
+            max,
+        }
+    }
+
+    /// Whether the label set is admitted: it is if it's known already or if there's room for it
+    fn admit(&self, labels: &[&str]) -> bool {
+        let hash = self.hasher.hash_one(labels);
+
+        // Nothing is ever removed, so once the set is full the unknown label sets are rejected
+        // under the read lock: the write lock is taken only to admit a new one
+        {
+            let seen = self.seen.read().unwrap();
+            if seen.contains(&hash) {
+                return true;
+            }
+            if seen.len() >= self.max {
+                return false;
+            }
+        }
+
+        let mut seen = self.seen.write().unwrap();
+        // It might have been added, or the set filled up, while we waited for the lock
+        if seen.len() < self.max {
+            seen.insert(hash);
+            return true;
+        }
+
+        seen.contains(&hash)
+    }
+}
+
 pub fn setup(
     registry: &Registry,
     tasks: &mut TaskManager,
@@ -113,27 +205,48 @@ pub struct HttpMetrics {
     pub duration_full: HistogramVec,
     pub request_size: HistogramVec,
     pub response_size: HistogramVec,
+    /// Requests recorded under the overflow labels (see [`LabelSets`]), broken down by the
+    /// metric family that ran out of room for their label set: `http_total` or the histograms
+    pub labels_overflow: IntCounterVec,
+    /// Label sets of `http_total`
+    label_sets: Arc<LabelSets>,
+    /// Label sets of the histograms, which are a part of the former. They're tracked apart,
+    /// so that the histograms keep their children when the counter runs out of room.
+    label_sets_histogram: Arc<LabelSets>,
 
     pub vector: Option<Arc<Vector>>,
 }
 
 impl HttpMetrics {
-    pub fn new(registry: &Registry, log_requests: bool, vector: Option<Arc<Vector>>) -> Self {
-        const LABELS_HTTP: &[&str] = &[
-            "tls",
-            "method",
-            "http",
-            "status",
-            "error",
-            "cache_status",
-            "cache_bypass_reason",
-            "response_verification_version",
-            "upstream",
-        ];
+    /// `max_label_sets` caps the number of distinct label sets of `http_total`,
+    /// and that of the histograms, see [`LabelSets`]
+    pub fn new(
+        registry: &Registry,
+        log_requests: bool,
+        vector: Option<Arc<Vector>>,
+        max_label_sets: usize,
+    ) -> Self {
+        let labels_histogram = &LABELS_HTTP[..LABELS_HTTP_HISTOGRAM];
+
+        let labels_overflow = register_int_counter_vec_with_registry!(
+            "http_labels_overflow_total",
+            "Counts the requests recorded with the overflow labels since there were too many distinct label sets",
+            &["metrics"],
+            registry
+        )
+        .unwrap();
+        // Have them exported from the start, so that their first increase can be seen
+        for x in ["http_total", "histograms"] {
+            labels_overflow.with_label_values(&[x]);
+        }
 
         Self {
             log_requests,
             vector,
+            label_sets: Arc::new(LabelSets::new(max_label_sets)),
+            label_sets_histogram: Arc::new(LabelSets::new(max_label_sets)),
+
+            labels_overflow,
 
             requests: register_int_counter_vec_with_registry!(
                 "http_total",
@@ -146,7 +259,7 @@ impl HttpMetrics {
             duration: register_histogram_vec_with_registry!(
                 "http_duration_sec",
                 "Records the duration of request processing in seconds",
-                LABELS_HTTP,
+                labels_histogram,
                 HTTP_DURATION_BUCKETS.to_vec(),
                 registry
             )
@@ -155,7 +268,7 @@ impl HttpMetrics {
             duration_full: register_histogram_vec_with_registry!(
                 "http_duration_full_sec",
                 "Records the full duration of request processing including response streaming in seconds",
-                LABELS_HTTP,
+                labels_histogram,
                 HTTP_DURATION_BUCKETS.to_vec(),
                 registry
             )
@@ -164,7 +277,7 @@ impl HttpMetrics {
             request_size: register_histogram_vec_with_registry!(
                 "http_request_size",
                 "Records the size of requests",
-                LABELS_HTTP,
+                labels_histogram,
                 HTTP_REQUEST_SIZE_BUCKETS.to_vec(),
                 registry
             )
@@ -173,12 +286,60 @@ impl HttpMetrics {
             response_size: register_histogram_vec_with_registry!(
                 "http_response_size",
                 "Records the size of responses",
-                LABELS_HTTP,
+                labels_histogram,
                 HTTP_RESPONSE_SIZE_BUCKETS.to_vec(),
                 registry
             )
             .unwrap(),
         }
+    }
+
+    /// Records a request with the given labels, see [`LABELS_HTTP`]
+    fn observe(
+        &self,
+        labels: &[&str; LABELS_HTTP.len()],
+        duration: Duration,
+        duration_full: Duration,
+        request_size: u64,
+        response_size: u64,
+    ) {
+        let mut overflow = [LABEL_OVERFLOW; LABELS_HTTP.len()];
+        overflow[LABEL_STATUS] = labels[LABEL_STATUS];
+
+        let labels_histogram = &labels[..LABELS_HTTP_HISTOGRAM];
+        let labels_histogram = if self.label_sets_histogram.admit(labels_histogram) {
+            labels_histogram
+        } else {
+            self.labels_overflow
+                .with_label_values(&["histograms"])
+                .inc();
+            &overflow[..LABELS_HTTP_HISTOGRAM]
+        };
+
+        let labels = if self.label_sets.admit(labels) {
+            labels
+        } else {
+            self.labels_overflow
+                .with_label_values(&["http_total"])
+                .inc();
+            &overflow
+        };
+
+        self.requests.with_label_values(labels).inc();
+        self.duration
+            .with_label_values(labels_histogram)
+            .observe(duration.as_secs_f64());
+        self.duration_full
+            .with_label_values(labels_histogram)
+            .observe(duration_full.as_secs_f64());
+        #[allow(clippy::cast_precision_loss)]
+        self.request_size
+            .with_label_values(labels_histogram)
+            .observe(request_size as f64);
+        #[allow(clippy::cast_precision_loss)]
+        self.response_size
+            .with_label_values(labels_histogram)
+            .observe(response_size as f64);
     }
 }
 
@@ -266,10 +427,11 @@ pub async fn middleware(
         _ => "none",
     };
 
-    let response_verification_version = ic_status
-        .as_ref()
-        .and_then(|x| x.metadata.response_verification_version)
-        .map_or_else(|| "none".into(), |x| x.to_string());
+    let response_verification_version = verification_version_label(
+        ic_status
+            .as_ref()
+            .and_then(|x| x.metadata.response_verification_version),
+    );
 
     let cache_status_str: &'static str = cache_status.into();
     // Strum IntoStaticStr doesn't respect to_string macro option, so fall back to allocation for now
@@ -321,30 +483,12 @@ pub async fn middleware(
             &error_cause,
             cache_status_str,
             cache_bypass_reason_str,
-            &response_verification_version,
+            response_verification_version,
             upstream,
         ];
 
         // Update metrics
-        state.requests.with_label_values(labels).inc();
-        state
-            .duration
-            .with_label_values(labels)
-            .observe(duration.as_secs_f64());
-        state
-            .duration_full
-            .with_label_values(labels)
-            .observe(duration_full.as_secs_f64());
-        #[allow(clippy::cast_precision_loss)]
-        state
-            .request_size
-            .with_label_values(labels)
-            .observe(request_size as f64);
-        #[allow(clippy::cast_precision_loss)]
-        state
-            .response_size
-            .with_label_values(labels)
-            .observe(response_size as f64);
+        state.observe(labels, duration, duration_full, request_size, response_size);
 
         let host = uri.host().unwrap_or("");
         let path = uri.path();
@@ -507,5 +651,211 @@ mod test {
         assert_eq!(status_label(&StatusCode::from_u16(299).unwrap()), "2xx");
         assert_eq!(status_label(&StatusCode::IM_A_TEAPOT), "4xx");
         assert_eq!(status_label(&StatusCode::from_u16(999).unwrap()), "other");
+    }
+
+    #[test]
+    fn test_verification_version_label() {
+        assert_eq!(verification_version_label(None), "none");
+        assert_eq!(verification_version_label(Some(1)), "1");
+        assert_eq!(verification_version_label(Some(2)), "2");
+        assert_eq!(verification_version_label(Some(3)), "other");
+        assert_eq!(verification_version_label(Some(u16::MAX)), "other");
+    }
+
+    #[test]
+    fn test_label_sets() {
+        let sets = LabelSets::new(2);
+
+        assert!(sets.admit(&["a", "b"]));
+        assert!(sets.admit(&["a", "c"]));
+        // Full
+        assert!(!sets.admit(&["a", "d"]));
+        assert!(!sets.admit(&["ab", ""]));
+        // ...but the known ones are still admitted
+        assert!(sets.admit(&["a", "b"]));
+        assert!(sets.admit(&["a", "c"]));
+    }
+
+    /// Number of children (label sets) of the metric family with the given name
+    fn children(registry: &Registry, name: &str) -> usize {
+        registry
+            .gather()
+            .iter()
+            .find(|x| x.name() == name)
+            .map_or(0, |x| x.get_metric().len())
+    }
+
+    const HISTOGRAMS: [&str; 4] = [
+        "http_duration_sec",
+        "http_duration_full_sec",
+        "http_request_size",
+        "http_response_size",
+    ];
+
+    /// Labels of each child of the metric family with the given name
+    fn labels_of(
+        registry: &Registry,
+        name: &str,
+    ) -> Vec<std::collections::HashMap<String, String>> {
+        registry
+            .gather()
+            .iter()
+            .find(|x| x.name() == name)
+            .unwrap()
+            .get_metric()
+            .iter()
+            .map(|x| {
+                x.get_label()
+                    .iter()
+                    .map(|l| (l.name().to_string(), l.value().to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_label_status_index() {
+        assert_eq!(LABELS_HTTP[LABEL_STATUS], "status");
+    }
+
+    /// Number of lines of the encoded metrics, i.e. of series (and their descriptions)
+    fn encoded_lines(registry: &Registry) -> usize {
+        std::str::from_utf8(&runner::encode(registry).unwrap())
+            .unwrap()
+            .lines()
+            .count()
+    }
+
+    /// The histograms have their own label sets cap
+    #[test]
+    fn test_http_metrics_histograms_bounded() {
+        const MAX: usize = 10;
+
+        let registry = Registry::new();
+        let metrics = HttpMetrics::new(&registry, false, None, MAX);
+
+        // Both overflow counters are exported before anything overflows
+        assert_eq!(children(&registry, "http_labels_overflow_total"), 2);
+
+        for i in 0..100 {
+            let error = format!("error{i}");
+            let labels = ["", "GET", "HTTP/1.1", "503", &error, "", "", "", ""];
+            metrics.observe(&labels, Duration::ZERO, Duration::ZERO, 0, 0);
+        }
+
+        // One overflow child, which has the status
+        for name in HISTOGRAMS {
+            assert_eq!(children(&registry, name), MAX + 1, "{name}");
+        }
+        let overflow = labels_of(&registry, "http_duration_sec")
+            .into_iter()
+            .find(|x| x["method"] == LABEL_OVERFLOW)
+            .unwrap();
+        assert_eq!(overflow["status"], "503");
+        assert_eq!(overflow["error"], LABEL_OVERFLOW);
+        assert_eq!(
+            metrics
+                .labels_overflow
+                .with_label_values(&["histograms"])
+                .get(),
+            90
+        );
+    }
+
+    /// Whatever combinations of labels the clients, canisters & API boundary nodes produce,
+    /// the number of series stays bounded
+    #[test]
+    fn test_http_metrics_series_bounded() {
+        const MAX: usize = 1000;
+
+        let registry = Registry::new();
+        let metrics = HttpMetrics::new(&registry, false, None, MAX);
+
+        let statuses = (100..=999)
+            .map(|x| status_label(&StatusCode::from_u16(x).unwrap()).to_string())
+            .collect::<HashSet<_>>();
+        let upstreams = (0..30).map(|x| format!("node{x}")).collect::<Vec<_>>();
+
+        // Many more combinations than fit, most of which differ only in the labels
+        // that the histograms don't have
+        let methods = ["GET", "POST", "PUT", "DELETE", "PATCH", ""];
+        let mut combinations = 0;
+        for status in &statuses {
+            for method in methods {
+                for (version, upstream) in ["none", "1", "2"]
+                    .iter()
+                    .flat_map(|v| upstreams.iter().map(move |u| (v, u)))
+                {
+                    let labels = [
+                        "TLSv1_3",
+                        method,
+                        "HTTP/2.0",
+                        status.as_str(),
+                        "",
+                        "MISS",
+                        "none",
+                        version,
+                        upstream,
+                    ];
+                    metrics.observe(&labels, Duration::ZERO, Duration::ZERO, 0, 0);
+                    combinations += 1;
+                }
+            }
+        }
+        assert!(combinations > MAX);
+
+        let overflows =
+            |metrics_: &str| metrics.labels_overflow.with_label_values(&[metrics_]).get();
+
+        // At most `MAX` label sets, plus an overflow one for some of the statuses
+        let overflow_children = children(&registry, "http_total") - MAX;
+        assert!(
+            (1..=statuses.len()).contains(&overflow_children),
+            "{overflow_children}"
+        );
+        assert_eq!(overflows("http_total"), (combinations - MAX) as u64);
+        // ...which keep the status
+        for labels in labels_of(&registry, "http_total") {
+            if labels["method"] == LABEL_OVERFLOW {
+                assert!(statuses.contains(&labels["status"]), "{labels:?}");
+                assert_eq!(labels["upstream"], LABEL_OVERFLOW);
+            }
+        }
+        // ...while the histograms, which have fewer labels, have room for all of theirs
+        for name in HISTOGRAMS {
+            assert_eq!(
+                children(&registry, name),
+                statuses.len() * methods.len(),
+                "{name}"
+            );
+        }
+        assert_eq!(overflows("histograms"), 0);
+
+        // Further requests with new labels don't add any series, besides the overflow one
+        // of their status, and the histograms keep recording them under the children they have
+        let observe = |upstream: &str| {
+            let labels = [
+                "TLSv1_3", "GET", "HTTP/2.0", "200", "", "MISS", "none", "x", upstream,
+            ];
+            metrics.observe(&labels, Duration::ZERO, Duration::ZERO, 0, 0);
+        };
+        observe("new");
+        let (lines, total) = (encoded_lines(&registry), children(&registry, "http_total"));
+        for upstream in &upstreams {
+            observe(upstream);
+        }
+        assert_eq!(children(&registry, "http_total"), total);
+        assert_eq!(encoded_lines(&registry), lines);
+        assert_eq!(overflows("histograms"), 0);
+
+        // The histograms don't have the per-node label
+        let families = registry.gather();
+        let histogram = families
+            .iter()
+            .find(|x| x.name() == "http_duration_sec")
+            .unwrap();
+        for metric in histogram.get_metric() {
+            assert!(metric.get_label().iter().all(|x| x.name() != "upstream"));
+        }
     }
 }

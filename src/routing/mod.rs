@@ -282,6 +282,7 @@ pub async fn setup_router(
         registry,
         cli.log.log_requests,
         vector,
+        cli.metrics.metrics_max_label_sets,
     ));
     let metrics_mw = from_fn_with_state(metrics_state, metrics::middleware);
 
