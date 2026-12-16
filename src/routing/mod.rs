@@ -345,8 +345,11 @@ pub async fn setup_router(
         ic_client,
         !cli.ic.ic_unsafe_disable_response_verification,
         cli.ic.ic_reject_unverified_responses,
+        cli.ic.ic_min_response_verification_version,
+        cli.ic.ic_strip_uncertified_headers,
         cli.http_server.http_server_body_read_timeout,
         cli.ic.ic_request_max_size,
+        cli.ic.ic_request_timeout,
     ));
     let state_api = Arc::new(proxy::ApiProxyState::new(
         http_client_hyper.clone(),
