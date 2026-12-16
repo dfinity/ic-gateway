@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Error, anyhow};
+use anyhow::{Context, Error, anyhow, bail};
 use async_trait::async_trait;
 use axum::{
     Router,
@@ -131,6 +131,66 @@ pub async fn middleware(
     next.run(request).await.into_response()
 }
 
+/// Limits of the MCP deploy tools, from the CLI.
+///
+/// They're used by a shared server where anyone with an Internet Identity can deploy,
+/// and the sync plugins run code from the uploaded bundles inside the gateway's process.
+/// So unlike the icp CLI's own defaults (4 GiB of memory and no limit on the duration),
+/// each plugin run gets a memory limit sized for several of them to run at once, and a deadline.
+fn deploy_config(cli: &McpCli) -> Result<DeployConfig, Error> {
+    let allowed_plugins = cli
+        .mcp_deploy_allowed_plugins
+        .iter()
+        .map(|x| x.trim().to_ascii_lowercase())
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>();
+    if let Some(v) = allowed_plugins
+        .iter()
+        .find(|x| x.len() != 64 || !x.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        bail!("invalid MCP deploy plugin hash, expected hex-encoded SHA-256: {v}");
+    }
+
+    if cli.mcp_deploy_plugin_max_memory == 0 {
+        bail!("MCP deploy plugin memory limit must be more than zero");
+    }
+    if cli.mcp_deploy_plugin_max_compute.as_secs() == 0 {
+        bail!("MCP deploy plugin CPU time limit must be at least 1s");
+    }
+    if cli.mcp_deploy_plugin_max_wall_clock.is_zero() {
+        bail!("MCP deploy plugin wall clock limit must be more than zero");
+    }
+    if cli.mcp_deploy_max_upload_size == 0 {
+        bail!("MCP deploy upload size limit must be more than zero");
+    }
+    if cli.mcp_deploy_max_extracted_size == 0 {
+        bail!("MCP deploy extracted size limit must be more than zero");
+    }
+    if cli.mcp_deploy_max_stored_size == Some(0) {
+        bail!("MCP deploy stored size limit must be more than zero");
+    }
+    // imcp2 would silently raise it to that, past the configured limit
+    if cli
+        .mcp_deploy_max_stored_size
+        .is_some_and(|x| x < cli.mcp_deploy_max_extracted_size)
+    {
+        bail!("MCP deploy stored size limit must be at least the extracted size limit");
+    }
+
+    Ok(DeployConfig {
+        concurrent: cli.mcp_deploy_max_concurrent,
+        max_upload_bytes: cli.mcp_deploy_max_upload_size,
+        max_extracted_bytes: cli.mcp_deploy_max_extracted_size,
+        max_stored_bytes: cli.mcp_deploy_max_stored_size,
+        allowed_plugins,
+        plugin_limits: PluginLimits {
+            memory_bytes: Some(cli.mcp_deploy_plugin_max_memory),
+            compute_secs: Some(cli.mcp_deploy_plugin_max_compute.as_secs()),
+            wall_clock: Some(cli.mcp_deploy_plugin_max_wall_clock),
+        },
+    })
+}
+
 /// Inject MCP routes into Router
 pub fn setup_mcp(
     cli: &McpCli,
@@ -163,48 +223,10 @@ pub fn setup_mcp(
         state_dir,
         require_resource: true,
         cimd_enabled: true,
-        // Limits of the deploy tools, spelled out: these are the values that
-        // `DeployConfig::default()` yields. The standalone `imcp2` binary could
-        // alternatively take them from environment variables, which are given
-        // next to each field (the gateway does not read them).
-        deploy: DeployConfig {
-            // $MCP_DEPLOY_MAX_CONCURRENT: deploys running at once across all sessions
-            concurrent: 2,
-            // $MCP_DEPLOY_MAX_UPLOAD_BYTES: max size of an uploaded (compressed) archive
-            max_upload_bytes: 128 * 1024 * 1024,
-            // $MCP_DEPLOY_MAX_EXTRACTED_BYTES: max size of one deploy's directory.
-            // Sized for a bundle that extracts to 256 MB: besides the extracted
-            // files (counted in whole 4 KiB blocks plus 1 KiB per entry), the
-            // directory holds a copy of each canister's module, so a bundle made
-            // up mostly of modules takes up to twice its extracted size.
-            max_extracted_bytes: 512 * 1024 * 1024,
-            // $MCP_DEPLOY_MAX_STORED_BYTES: max size of all bundles held at once.
-            // `None` means one bundle per concurrent deploy plus one (arriving or
-            // waiting), i.e. (2 + 1) * 512 MiB = 1536 MiB, and follows `concurrent`
-            // if that changes. A build also holds a scratch copy of the module
-            // for each canister, which is not counted here: up to
-            // `max_extracted_bytes` again per running deploy (where many
-            // canisters share one module), so the state directory needs about
-            // 2.5 GiB (2560 MiB) in all.
-            max_stored_bytes: None,
-            // $MCP_DEPLOY_ALLOWED_PLUGINS: sha256 of extra sync plugins to run
-            // besides the ones imcp2 knows
-            allowed_plugins: vec![
-                // icp-cli-quickjs-plugin 0.1.0 (icp_js_plugin.wasm):
-                // https://github.com/dfinity/icp-cli-quickjs-plugin/releases/tag/0.1.0
-                "67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f".into(),
-            ],
-            // What each sync plugin run is held to. These are the icp CLI's own
-            // defaults.
-            plugin_limits: PluginLimits {
-                // $MCP_DEPLOY_PLUGIN_MAX_MEMORY_BYTES: 4 GiB
-                memory_bytes: Some(4 * 1024 * 1024 * 1024),
-                // $MCP_DEPLOY_PLUGIN_MAX_COMPUTE_SECS: 60s of CPU time
-                compute_secs: Some(60),
-                // $MCP_DEPLOY_PLUGIN_MAX_WALL_CLOCK_SECS: no limit on the whole run
-                wall_clock: None,
-            },
-        },
+        // With the defaults the state directory needs about 2.5 GiB: (2 + 1) bundles of
+        // 512 MiB held at once, plus a scratch copy of the modules (up to a bundle's size)
+        // for each running deploy, which isn't counted in `max_stored_bytes`.
+        deploy: deploy_config(cli)?,
     };
 
     // Also sets up the deploy tools state (under the state directory), before the
@@ -305,5 +327,101 @@ mod test {
     #[test]
     fn test_ii_type_from_str_custom_invalid_url() {
         assert!(IiType::from_str("aaaaa-aa:not a url").is_err());
+    }
+
+    fn deploy_config_from(args: &[&str]) -> Result<DeployConfig, Error> {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from(std::iter::once(&"ic-gateway").chain(args))?;
+        deploy_config(&cli.mcp)
+    }
+
+    #[test]
+    fn test_deploy_config_defaults() {
+        let config = deploy_config_from(&[]).unwrap();
+
+        assert_eq!(config.concurrent, 2);
+        assert_eq!(config.max_upload_bytes, 128 * 1024 * 1024);
+        assert_eq!(config.max_extracted_bytes, 512 * 1024 * 1024);
+        assert_eq!(config.max_stored_bytes, None);
+        // No extra plugins: the QuickJS one is among those that imcp2 knows
+        // (`imcp2_core::deploy::KNOWN_PLUGINS`)
+        assert_eq!(config.allowed_plugins, Vec::<String>::new());
+
+        // Each plugin run is bounded in memory, CPU time & duration
+        assert_eq!(config.plugin_limits.memory_bytes, Some(1024 * 1024 * 1024));
+        assert_eq!(config.plugin_limits.compute_secs, Some(60));
+        assert_eq!(
+            config.plugin_limits.wall_clock,
+            Some(Duration::from_mins(10))
+        );
+    }
+
+    #[test]
+    fn test_deploy_config_args() {
+        let config = deploy_config_from(&[
+            "--mcp-deploy-max-concurrent",
+            "1",
+            "--mcp-deploy-max-upload-size",
+            "16MB",
+            "--mcp-deploy-max-extracted-size",
+            "64MB",
+            "--mcp-deploy-max-stored-size",
+            "256MB",
+            "--mcp-deploy-allowed-plugins",
+            &format!("{},{}", "A".repeat(64), "b".repeat(64)),
+            "--mcp-deploy-plugin-max-memory",
+            "256MB",
+            "--mcp-deploy-plugin-max-compute",
+            "10s",
+            "--mcp-deploy-plugin-max-wall-clock",
+            "2m",
+        ])
+        .unwrap();
+
+        assert_eq!(config.concurrent, 1);
+        assert_eq!(config.max_upload_bytes, 16 * 1024 * 1024);
+        assert_eq!(config.max_extracted_bytes, 64 * 1024 * 1024);
+        assert_eq!(config.max_stored_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(config.allowed_plugins, vec!["a".repeat(64), "b".repeat(64)]);
+        assert_eq!(config.plugin_limits.memory_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(config.plugin_limits.compute_secs, Some(10));
+        assert_eq!(
+            config.plugin_limits.wall_clock,
+            Some(Duration::from_mins(2))
+        );
+
+        // An empty value adds no extra plugins either
+        let config = deploy_config_from(&["--mcp-deploy-allowed-plugins", ""]).unwrap();
+        assert_eq!(config.allowed_plugins, Vec::<String>::new());
+
+        // Invalid values
+        for args in [
+            &["--mcp-deploy-max-concurrent", "0"][..],
+            &["--mcp-deploy-allowed-plugins", "foo"],
+            &["--mcp-deploy-allowed-plugins", &"g".repeat(64)],
+            &["--mcp-deploy-plugin-max-memory", "0"],
+            &["--mcp-deploy-plugin-max-compute", "500ms"],
+            &["--mcp-deploy-plugin-max-wall-clock", "0s"],
+            // Less than the extracted size limit (512 MiB by default)
+            &["--mcp-deploy-max-stored-size", "256MB"],
+        ] {
+            assert!(deploy_config_from(args).is_err(), "{args:?}");
+        }
+
+        // A zero size limit is rejected with an error that names it
+        for (flag, name) in [
+            ("--mcp-deploy-max-upload-size", "upload"),
+            ("--mcp-deploy-max-extracted-size", "extracted"),
+            ("--mcp-deploy-max-stored-size", "stored"),
+        ] {
+            let Err(e) = deploy_config_from(&[flag, "0"]) else {
+                panic!("{flag} 0 was accepted");
+            };
+            assert_eq!(
+                e.to_string(),
+                format!("MCP deploy {name} size limit must be more than zero")
+            );
+        }
     }
 }
