@@ -338,13 +338,18 @@ impl From<HttpGatewayError> for ErrorCause {
 
 /// Whether the HTTP gateway library rejected the response since it couldn't verify it, judging
 /// by the message of its `AgentError::InvalidHttpResponse`: the library tells these apart from
-/// the other invalid responses only in the message, which mentions verification.
+/// the other invalid responses only in the message.
 /// That's a 206 response to a request without `Range` whose `Content-Range` isn't covered by
 /// its verification (e.g. one verified with v1), so it can't be stitched with the other chunks.
+/// It's matched by the whole of the library's message, which is fixed: other messages quote the
+/// canister's `Content-Range` (e.g. `Invalid Content-Range header '...'`), so a canister could
+/// make them contain any part of it.
 /// Should the library's wording change, these would be reported as `HttpGateway` errors:
 /// their error cause and page would differ, but they'd still be rejected.
 fn rejected_as_unverifiable(message: &str) -> bool {
-    message.to_ascii_lowercase().contains("verif")
+    message
+        == "missing Content-Range header in 206 response, or it is not covered by response \
+            verification"
 }
 
 impl From<anyhow::Error> for ErrorCause {
@@ -970,6 +975,10 @@ mod test {
              2vxsx-fae",
             "unexpected StreamingStrategy in 206 response",
             "Invalid Content-Range header 'foo'",
+            // The canister's own Content-Range, which the library quotes, can't make it one
+            "Invalid Content-Range header 'missing Content-Range header in 206 response, or it \
+             is not covered by response verification'",
+            "Invalid bytes spec in Content-Range header 'Response Verification'",
         ] {
             let (cause, details) = invalid_response(msg);
             assert_eq!(

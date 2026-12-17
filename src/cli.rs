@@ -265,6 +265,10 @@ pub struct Ic {
     /// The body is collected before the response is served: up to this many bytes, plus one
     /// streamed chunk (see `--ic-response-max-size`), are held in memory for each such response,
     /// and verifying them takes a copy.
+    /// Collecting it takes one query call per chunk, one after the other, up to 1000 of them,
+    /// before the response head is sent, and within `--ic-request-timeout`: a body in many small
+    /// chunks delays the response, and fails with a `backend_timeout` error if collecting it
+    /// takes longer than that.
     /// The default takes the bodies that the HTTP gateway library verified before it had this
     /// limit (the first chunk and 4 more), e.g. 5 chunks of the asset canister (1.9MB each).
     #[clap(env, long, default_value = "10MB", value_parser = parse_size_usize)]
@@ -307,9 +311,11 @@ pub struct Ic {
     /// without a limit it could hold the gateway's resources for as long as the Agent polls
     /// for its result. Past it the request fails with a `backend_timeout` error.
     /// It also limits how long the Agent polls for the result of such update calls.
-    /// It covers getting the response (its head), not streaming its body afterwards: that's paced
-    /// by the client, and each chunk that it takes to fetch is bounded by the HTTP client's
-    /// timeouts (`--http-client-timeout`), so large assets can take longer to download.
+    /// It covers getting the response (its head), which includes collecting a body streamed with
+    /// the legacy callback strategy to verify it (see `--ic-max-verified-streamed-body-size`),
+    /// not streaming its body afterwards: that's paced by the client, and each chunk that it
+    /// takes to fetch is bounded by the HTTP client's timeouts (`--http-client-timeout`), so
+    /// large assets can take longer to download.
     #[clap(env, long, default_value = "60s", value_parser = parse_duration)]
     pub ic_request_timeout: Duration,
 
