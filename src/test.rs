@@ -416,6 +416,12 @@ pub mod certifier {
     use candid::Principal;
     use ic_bn_lib::ic_transport_types::{Envelope, TransportCallResponse, to_request_id};
     use ic_certification::{Certificate, HashTree, fork, labeled, leaf};
+    use ic_http_certification::{
+        CERTIFICATE_EXPRESSION_HEADER_NAME, DefaultCelBuilder, DefaultCelExpression,
+        DefaultResponseCertification, HttpCertification, HttpCertificationPath,
+        HttpCertificationTree, HttpCertificationTreeEntry, HttpResponse,
+        utils::add_v2_certificate_header,
+    };
     use ic_verify_bls_signature::PrivateKey;
     use sha2::{Digest, Sha256};
     use tempfile::NamedTempFile;
@@ -517,6 +523,42 @@ pub mod certifier {
                     BASE64.encode(serde_cbor_2::to_vec(&tree).unwrap())
                 ),
             )
+        }
+
+        /// Adds the response verification v2 headers that certify `response`, with the given
+        /// `headers` of it, for a request to `path` of `canister_id`. The request isn't
+        /// certified.
+        pub fn certify_v2_response(
+            &self,
+            canister_id: Principal,
+            path: &str,
+            response: &mut HttpResponse<'static>,
+            headers: &[&str],
+        ) {
+            let cel_expr = DefaultCelBuilder::response_only_certification()
+                .with_response_certification(
+                    DefaultResponseCertification::certified_response_headers(headers.to_vec()),
+                )
+                .build();
+            response.add_header((
+                CERTIFICATE_EXPRESSION_HEADER_NAME.to_string(),
+                DefaultCelExpression::ResponseOnly(cel_expr.clone()).to_string(),
+            ));
+            let certification =
+                HttpCertification::response_only(&cel_expr, response, None).unwrap();
+            let cert_path = HttpCertificationPath::exact(path);
+            let entry = HttpCertificationTreeEntry::new(cert_path.clone(), certification);
+            let mut tree = HttpCertificationTree::default();
+            tree.insert(&entry);
+            let witness = tree.witness(&entry, path).unwrap();
+            let certificate = self.certificate_of(labeled(
+                "canister",
+                labeled(
+                    canister_id.as_slice(),
+                    labeled("certified_data", leaf(tree.root_hash().to_vec())),
+                ),
+            ));
+            add_v2_certificate_header(&certificate, response, &witness, &cert_path.to_expr_path());
         }
 
         /// Returns the CBOR-encoded response of the `call` endpoint to the update call in
