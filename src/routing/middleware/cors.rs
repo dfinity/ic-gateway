@@ -383,7 +383,7 @@ mod test {
     use http::StatusCode;
     use http_body_util::BodyExt;
     use ic_bn_lib::{hval, principal};
-    use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
+    use ic_http_gateway_protocol::{HttpGatewayResponseMetadata, StreamingCallbackCount};
     use tower::ServiceExt;
 
     use fqdn::fqdn;
@@ -404,6 +404,8 @@ mod test {
             metadata: HttpGatewayResponseMetadata {
                 upgraded_to_update_call: false,
                 response_verification_version: None,
+                streamed_with_unverified_callbacks: false,
+                streaming_callbacks: StreamingCallbackCount::default(),
                 internal_error: None,
             },
         });

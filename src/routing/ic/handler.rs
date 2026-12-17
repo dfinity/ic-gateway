@@ -277,31 +277,33 @@ fn sanitize_headers(
     }
 }
 
-/// Whether a response is a partial one verified with v1.
+/// Whether a response is a partial one verified with v1: a 206 response to an explicit range
+/// request, which the HTTP gateway library returns as it came.
 /// v1 certifies only the body, but neither the status code nor `Content-Range`,
 /// so v1 responses can't be partial. Otherwise a certified body could be relabeled as some
-/// range of the asset, either while the library assembles a range-streamed response
-/// or in a buffered 206 response to an explicit range request.
-/// A legitimate v1 partial response can't exist anyway, as v1 certifies a single full-body
-/// hash per path, so these are always rejected on domains that require verification.
+/// range of the asset. A legitimate v1 partial response can't exist anyway, as v1 certifies
+/// a single full-body hash per path, so these are always rejected on domains that require
+/// verification.
+/// The library itself doesn't assemble a range-streamed response (from a 206 response to a
+/// request without `Range`) out of a v1 response: it takes the ranges only from
+/// a `Content-Range` that v2 certifies, so a v1 response is never streamed.
 fn partial_v1_response(status: &IcResponseStatus, http_status: StatusCode) -> bool {
-    verified_with_v1(status) && (status.streaming || http_status == StatusCode::PARTIAL_CONTENT)
+    verified_with_v1(status) && http_status == StatusCode::PARTIAL_CONTENT
 }
 
 /// Whether a response can be served on a domain that requires verification.
 /// Only enforced with `--ic-reject-unverified-responses`, except for the v1 partial responses
 /// (see `partial_v1_response()`) that are always rejected.
-fn response_verified(
-    status: &IcResponseStatus,
-    http_status: StatusCode,
-    query_after_update: bool,
-) -> bool {
+fn response_verified(status: &IcResponseStatus, http_status: StatusCode) -> bool {
     // Verified by the HTTP gateway library, but not a v1 partial response
     (status.metadata.response_verification_version.is_some()
         && !partial_v1_response(status, http_status))
-        // Certified update call response, unless parts of the body were fetched afterwards
-        // with unverified queries (streaming callbacks)
-        || (status.metadata.upgraded_to_update_call && !status.streaming && !query_after_update)
+        // Certified update call response, unless the rest of its body is streamed with
+        // callbacks afterwards: they're uncertified queries, which the library streams without
+        // verifying, whatever the limit for verified streamed bodies. The rest of a 206 response
+        // is fetched with range queries instead, which the library verifies one by one.
+        || (status.metadata.upgraded_to_update_call
+            && !status.metadata.streamed_with_unverified_callbacks)
 }
 
 /// What to do with a response from the HTTP gateway library
@@ -324,7 +326,6 @@ enum Verdict {
 fn response_verdict(
     status: &IcResponseStatus,
     http_status: StatusCode,
-    query_after_update: bool,
     verify: bool,
     reject_unverified: bool,
     min_version: u16,
@@ -343,14 +344,15 @@ fn response_verdict(
     }
 
     // The library returns some responses unverified, or only partially verified, even when
-    // verification was requested (e.g. callback-streamed bodies beyond its verified budget,
-    // callback chunks following an update call or v1 partial responses).
+    // verification was requested: the bodies streamed with callbacks that don't end within
+    // its limit for verified streamed bodies (`--ic-max-verified-streamed-body-size`), those
+    // that follow an update call, or v1 partial responses.
     // Never serve v1 partial responses on a certified domain: there's no legitimate use for
     // them. Unverified ones are rejected only with `--ic-reject-unverified-responses`,
     // since legacy callback streaming of large bodies depends on them.
     if partial_v1_response(status, http_status) {
         Verdict::Reject
-    } else if response_verified(status, http_status, query_after_update) {
+    } else if response_verified(status, http_status) {
         Verdict::Serve
     } else if reject_unverified
         // An unverified query's `304` would make the browser or a cache reuse a body that it
@@ -367,6 +369,16 @@ pub struct HandlerState {
     client: HttpGatewayClient,
     verify_response: bool,
     reject_unverified_responses: bool,
+    /// The HTTP gateway library's limit for verified streamed bodies, see
+    /// `--ic-max-verified-streamed-body-size`. The library collects a body streamed with
+    /// callbacks that ends within it to verify it. It streams longer ones, and those that follow
+    /// an update call (their callbacks are uncertified queries), without verification:
+    /// `response_verdict()` treats them like any other unverified response.
+    max_verified_streamed_body_size: usize,
+    /// Most callbacks that the library makes to collect such a body, see
+    /// `--ic-max-verified-streamed-body-callbacks`. It streams the bodies that don't end within
+    /// them without verification, like those over the size limit.
+    max_verified_streamed_body_callbacks: usize,
     min_verification_version: u16,
     /// Whether to remove the uncertified headers with side effects in the browser,
     /// see `--ic-strip-uncertified-headers`
@@ -383,6 +395,8 @@ impl HandlerState {
         client: HttpGatewayClient,
         verify_response: bool,
         reject_unverified_responses: bool,
+        max_verified_streamed_body_size: usize,
+        max_verified_streamed_body_callbacks: usize,
         min_verification_version: u16,
         strip_uncertified_headers: bool,
         body_read_timeout: Duration,
@@ -393,6 +407,8 @@ impl HandlerState {
             client,
             verify_response,
             reject_unverified_responses,
+            max_verified_streamed_body_size,
+            max_verified_streamed_body_callbacks,
             min_verification_version,
             strip_uncertified_headers,
             body_read_timeout,
@@ -497,9 +513,17 @@ pub async fn handler(
             let mut req = state.client.request(args);
             // Skip verification if it's disabled globally or if it is a "raw" request.
             req.unsafe_set_skip_verification(!verify);
+            // Where nothing is verified, the library would still collect the streamed bodies
+            // up to the limit before serving them, for nothing
+            req.set_max_verified_streamed_body_size(
+                verify.then_some(state.max_verified_streamed_body_size),
+            );
+            req.set_max_verified_streamed_body_callbacks(Some(
+                state.max_verified_streamed_body_callbacks,
+            ));
             let resp = req.send().await;
 
-            let (bn_req_meta, bn_resp_meta, query_after_update) = CONTEXT.with(|x| {
+            let (bn_req_meta, bn_resp_meta) = CONTEXT.with(|x| {
                 let mut x = x.borrow_mut();
                 let mut resp_meta = BNResponseMetadata::from(&mut x.headers_in);
                 resp_meta.status = Some(x.status.unwrap_or(StatusCode::OK));
@@ -509,16 +533,15 @@ pub async fn handler(
                         upstream: x.hostname.clone(),
                     },
                     resp_meta,
-                    x.query_after_update,
                 )
             });
 
-            (resp, bn_req_meta, bn_resp_meta, query_after_update)
+            (resp, bn_req_meta, bn_resp_meta)
         }),
     )
     .await;
 
-    let Ok((resp, bn_req_meta, bn_resp_meta, query_after_update)) = result else {
+    let Ok((resp, bn_req_meta, bn_resp_meta)) = result else {
         return ErrorCause::Backend(BackendError::Timeout).into_response();
     };
 
@@ -536,7 +559,6 @@ pub async fn handler(
         let verdict = response_verdict(
             &ic_status,
             http_status,
-            query_after_update,
             verify,
             state.reject_unverified_responses,
             state.min_verification_version,
@@ -580,32 +602,47 @@ pub async fn handler(
 
 #[cfg(test)]
 mod test {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use async_trait::async_trait;
     use axum::body::{Body, to_bytes};
-    use candid::{CandidType, Decode, Deserialize, Encode, define_function};
+    use candid::{CandidType, Decode, Deserialize, Encode, Principal, define_function};
     use http_body_util::{BodyExt, Full};
     use ic_bn_lib::{
         http::{ClientHttp, headers::X_IC_ERROR_CAUSE, headers::X_REAL_IP},
         ic_agent::agent::ReplyResponse,
         ic_transport_types::{Envelope, EnvelopeContent, QueryResponse},
     };
-    use ic_http_gateway_protocol::HttpGatewayResponseMetadata;
+    use ic_http_gateway_protocol::{HttpGatewayResponseMetadata, StreamingCallbackCount};
+    use tempfile::NamedTempFile;
 
     use super::*;
     use crate::test::{
-        generate_response, get, request, setup_test_router_with_canister,
+        certifier::TestCertifier, generate_response, get, request, setup_test_router_with_canister,
         setup_test_router_with_verification,
     };
 
+    /// The status of a response whose body, if `streaming`, is streamed with callbacks, unless
+    /// it's verified (`version`), as the library tells them apart
     fn status(streaming: bool, upgraded: bool, version: Option<u16>) -> IcResponseStatus {
         IcResponseStatus {
             streaming,
             metadata: HttpGatewayResponseMetadata {
                 upgraded_to_update_call: upgraded,
                 response_verification_version: version,
+                streamed_with_unverified_callbacks: streaming && version.is_none(),
+                streaming_callbacks: StreamingCallbackCount::default(),
                 internal_error: None,
             },
         }
+    }
+
+    /// The status of an update call reply whose body is the first part of an asset, whose other
+    /// parts the library fetches with range queries and verifies one by one
+    fn stitched_update_status() -> IcResponseStatus {
+        let mut status = status(true, true, None);
+        status.metadata.streamed_with_unverified_callbacks = false;
+        status
     }
 
     #[test]
@@ -613,8 +650,7 @@ mod test {
         const OK: StatusCode = StatusCode::OK;
         const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
 
-        // v1: range-streamed or buffered 206
-        assert!(partial_v1_response(&status(true, false, Some(1)), OK));
+        // v1: buffered 206
         assert!(partial_v1_response(&status(false, false, Some(1)), PARTIAL));
         // v1: buffered full response
         assert!(!partial_v1_response(&status(false, false, Some(1)), OK));
@@ -636,33 +672,22 @@ mod test {
         const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
 
         // Verified by the library, buffered or range-streamed
-        assert!(response_verified(&status(false, false, Some(2)), OK, false));
-        assert!(response_verified(&status(true, false, Some(2)), OK, false));
+        assert!(response_verified(&status(false, false, Some(2)), OK));
+        assert!(response_verified(&status(true, false, Some(2)), OK));
         // v2 certifies the status code, so a 206 for an explicit range request is fine
-        assert!(response_verified(
-            &status(false, false, Some(2)),
-            PARTIAL,
-            false
-        ));
-        // v1 is fine for buffered full responses, but not for range-streamed ones
-        assert!(response_verified(&status(false, false, Some(1)), OK, false));
-        assert!(!response_verified(&status(true, false, Some(1)), OK, false));
-        // v1 doesn't certify the status code or `Content-Range`, so no buffered 206 either
-        assert!(!response_verified(
-            &status(false, false, Some(1)),
-            PARTIAL,
-            false
-        ));
+        assert!(response_verified(&status(false, false, Some(2)), PARTIAL));
+        // v1 is fine for buffered full responses
+        assert!(response_verified(&status(false, false, Some(1)), OK));
+        // v1 doesn't certify the status code or `Content-Range`, so no buffered 206
+        assert!(!response_verified(&status(false, false, Some(1)), PARTIAL));
         // Unverified callback streaming
-        assert!(!response_verified(&status(true, false, None), OK, false));
-        assert!(!response_verified(&status(true, false, None), OK, true));
+        assert!(!response_verified(&status(true, false, None), OK));
         // Update call without callbacks
-        assert!(response_verified(&status(false, true, None), OK, false));
-        // Update call with buffered (unverified) callback chunks
-        assert!(!response_verified(&status(false, true, None), OK, true));
-        // Update call that is still streaming
-        assert!(!response_verified(&status(true, true, None), OK, false));
-        assert!(!response_verified(&status(true, true, None), OK, true));
+        assert!(response_verified(&status(false, true, None), OK));
+        // Update call whose body is streamed with (unverified) callbacks
+        assert!(!response_verified(&status(true, true, None), OK));
+        // Update call whose body is stitched with (verified) range queries
+        assert!(response_verified(&stitched_update_status(), OK));
     }
 
     #[test]
@@ -672,7 +697,7 @@ mod test {
         const OK: StatusCode = StatusCode::OK;
         const PARTIAL: StatusCode = StatusCode::PARTIAL_CONTENT;
 
-        // (case, status, HTTP status, query after update, verdict by default, verdict with
+        // (case, status, HTTP status, verdict by default, verdict with
         // `--ic-reject-unverified-responses`)
         let cases = [
             // v1 partial responses: always rejected
@@ -680,15 +705,6 @@ mod test {
                 "v1 buffered 206",
                 status(false, false, Some(1)),
                 PARTIAL,
-                false,
-                Reject,
-                Reject,
-            ),
-            (
-                "v1 range-streamed",
-                status(true, false, Some(1)),
-                OK,
-                false,
                 Reject,
                 Reject,
             ),
@@ -697,7 +713,6 @@ mod test {
                 "v1 buffered full",
                 status(false, false, Some(1)),
                 OK,
-                false,
                 Serve,
                 Serve,
             ),
@@ -705,7 +720,6 @@ mod test {
                 "v2 buffered 206",
                 status(false, false, Some(2)),
                 PARTIAL,
-                false,
                 Serve,
                 Serve,
             ),
@@ -713,32 +727,23 @@ mod test {
                 "v2 range-streamed",
                 status(true, false, Some(2)),
                 OK,
-                false,
                 Serve,
                 Serve,
             ),
+            ("update call", status(false, true, None), OK, Serve, Serve),
             (
-                "update call",
-                status(false, true, None),
+                "update call, stitched ranges",
+                stitched_update_status(),
                 OK,
-                false,
                 Serve,
                 Serve,
             ),
-            // Unverified: served (but not cached) by default, rejected with the flag
+            // Unverified: served (but not cached) by default, rejected with the flag.
+            // With it the library rejects the callback streams itself, unless they're verified.
             (
                 "callback stream",
                 status(true, false, None),
                 OK,
-                false,
-                ServeUnverified,
-                Reject,
-            ),
-            (
-                "update call, buffered callbacks",
-                status(false, true, None),
-                OK,
-                true,
                 ServeUnverified,
                 Reject,
             ),
@@ -746,39 +751,29 @@ mod test {
                 "update call, callback stream",
                 status(true, true, None),
                 OK,
-                true,
                 ServeUnverified,
                 Reject,
             ),
             // An unverified query's 304 is never served, an update call reply's is
             (
                 "unverified query 304",
-                status(false, false, None),
+                status(true, false, None),
                 StatusCode::NOT_MODIFIED,
-                false,
                 Reject,
                 Reject,
             ),
             (
-                "update call 304, buffered callbacks",
-                status(false, true, None),
+                "update call 304, callback stream",
+                status(true, true, None),
                 StatusCode::NOT_MODIFIED,
-                true,
                 ServeUnverified,
                 Reject,
             ),
         ];
 
-        for (case, status, http_status, query_after_update, default, strict) in cases {
+        for (case, status, http_status, default, strict) in cases {
             let verdict = |verify, reject_unverified, min_version| {
-                response_verdict(
-                    &status,
-                    http_status,
-                    query_after_update,
-                    verify,
-                    reject_unverified,
-                    min_version,
-                )
+                response_verdict(&status, http_status, verify, reject_unverified, min_version)
             };
 
             assert_eq!(verdict(true, false, 1), default, "{case}: default");
@@ -1098,8 +1093,7 @@ mod test {
         );
     }
 
-    /// Number of chunks in the body of [`CallbackStreamingCanister`]: more than the HTTP gateway
-    /// library fetches with callbacks before it gives up verifying the body (4 after the first one)
+    /// Number of chunks in the body of [`CallbackStreamingCanister`] by default, 6 bytes each
     const STREAMED_CHUNKS: u64 = 6;
 
     // The canister's legacy streaming types, as in `ic_utils::interfaces::http_request`.
@@ -1129,6 +1123,7 @@ mod test {
         headers: Vec<(String, String)>,
         body: Vec<u8>,
         streaming_strategy: Option<StreamingStrategy>,
+        upgrade: Option<bool>,
     }
 
     #[derive(CandidType, Deserialize)]
@@ -1137,91 +1132,199 @@ mod test {
         token: Option<StreamingToken>,
     }
 
-    /// Fake IC whose canister answers `http_request` with a body of [`STREAMED_CHUNKS`] chunks
-    /// streamed with the legacy callback strategy, which the library serves unverified.
+    /// Decodes the envelope of a request to the fake IC
+    async fn envelope(req: http::Request<Full<Bytes>>) -> Envelope<'static> {
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        serde_cbor_2::from_slice(&body).unwrap()
+    }
+
+    /// Returns the fake IC's CBOR-encoded response `body`
+    fn cbor_response(body: Vec<u8>) -> Response {
+        Response::builder()
+            .header(http::header::CONTENT_TYPE, "application/cbor")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// Returns the fake IC's reply to a query with the candid-encoded `arg`, unsigned
+    fn query_reply(arg: Vec<u8>) -> Response {
+        let reply = QueryResponse::Replied {
+            reply: ReplyResponse { arg },
+            signatures: vec![],
+        };
+        cbor_response(serde_cbor_2::to_vec(&reply).unwrap())
+    }
+
+    /// Writes the root key of [`TestCertifier`] to a file for `--ic-root-key`, so the gateway
+    /// can verify the certificates of the fake ICs
+    fn root_key_file() -> NamedTempFile {
+        TestCertifier::default().root_key_file()
+    }
+
+    /// Fake IC whose canister answers `http_request` with a body of `chunks` chunks streamed with
+    /// the legacy callback strategy, without certifying it. If `upgrade` is set, it asks for the
+    /// query to be upgraded to an update call instead, whose certified reply streams the body.
     #[derive(Debug)]
-    struct CallbackStreamingCanister;
+    struct CallbackStreamingCanister {
+        chunks: u64,
+        upgrade: bool,
+        headers: Vec<(String, String)>,
+        certifier: TestCertifier,
+        /// Number of streaming callback queries
+        callbacks: AtomicU64,
+        /// Number of update calls
+        update_calls: AtomicU64,
+    }
 
-    #[async_trait]
-    impl ClientHttp<Full<Bytes>> for CallbackStreamingCanister {
-        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
-            let body = req.into_body().collect().await.unwrap().to_bytes();
-            let envelope: Envelope = serde_cbor_2::from_slice(&body).unwrap();
-            let EnvelopeContent::Query {
-                canister_id,
-                method_name,
-                arg,
-                ..
-            } = envelope.content.into_owned()
-            else {
-                return Ok(generate_response(16));
-            };
+    impl Default for CallbackStreamingCanister {
+        fn default() -> Self {
+            Self::new(STREAMED_CHUNKS)
+        }
+    }
 
-            let chunk = |index| format!("chunk{index}").into_bytes();
-            let reply = match method_name.as_str() {
-                "http_request" => Encode!(&StreamingHttpResponse {
-                    status_code: 200,
-                    headers: vec![
-                        ("Content-Type".into(), "text/plain".into()),
-                        ("Set-Cookie".into(), "session=evil".into()),
-                        ("Cache-Control".into(), "public, max-age=31536000".into()),
-                        ("CDN-Cache-Control".into(), "max-age=31536000".into()),
-                        ("Connection".into(), "cache-control".into()),
-                        (
-                            "Access-Control-Allow-Origin".into(),
-                            "https://evil.example".into(),
-                        ),
-                        ("Access-Control-Allow-Credentials".into(), "true".into()),
-                    ],
-                    body: chunk(0),
-                    streaming_strategy: Some(StreamingStrategy::Callback(CallbackStrategy {
+    impl CallbackStreamingCanister {
+        /// A canister that streams `chunks` chunks in reply to the query, with headers that have
+        /// side effects in the browser
+        fn new(chunks: u64) -> Self {
+            Self {
+                chunks,
+                upgrade: false,
+                headers: [
+                    ("Content-Type", "text/plain"),
+                    ("Set-Cookie", "session=evil"),
+                    ("Cache-Control", "public, max-age=31536000"),
+                    ("CDN-Cache-Control", "max-age=31536000"),
+                    ("Connection", "cache-control"),
+                    ("Access-Control-Allow-Origin", "https://evil.example"),
+                    ("Access-Control-Allow-Credentials", "true"),
+                ]
+                .map(|(k, v)| (k.into(), v.into()))
+                .to_vec(),
+                certifier: TestCertifier::default(),
+                callbacks: AtomicU64::new(0),
+                update_calls: AtomicU64::new(0),
+            }
+        }
+
+        /// A canister that streams `chunks` chunks in the certified reply of an update call,
+        /// with headers that would let a verified response be cached
+        fn upgrading(chunks: u64) -> Self {
+            Self {
+                upgrade: true,
+                headers: [
+                    ("Content-Type", "text/plain"),
+                    ("Cache-Control", "public, max-age=31536000"),
+                ]
+                .map(|(k, v)| (k.into(), v.into()))
+                .to_vec(),
+                ..Self::new(chunks)
+            }
+        }
+
+        fn callbacks(&self) -> u64 {
+            self.callbacks.load(Ordering::SeqCst)
+        }
+
+        fn update_calls(&self) -> u64 {
+            self.update_calls.load(Ordering::SeqCst)
+        }
+
+        fn chunk(index: u64) -> Vec<u8> {
+            format!("chunk{index}").into_bytes()
+        }
+
+        /// The whole body that the canister streams
+        fn body(&self) -> Vec<u8> {
+            (0..self.chunks).flat_map(Self::chunk).collect()
+        }
+
+        /// The candid-encoded response whose body starts with the first chunk, and streams
+        /// the others with callbacks, if any
+        fn streaming_response(&self, canister_id: Principal) -> Vec<u8> {
+            Encode!(&StreamingHttpResponse {
+                status_code: 200,
+                headers: self.headers.clone(),
+                body: Self::chunk(0),
+                streaming_strategy: (self.chunks > 1).then(|| {
+                    StreamingStrategy::Callback(CallbackStrategy {
                         callback: StreamingCallback::new(
                             canister_id,
                             "http_request_streaming_callback".into(),
                         ),
                         token: StreamingToken { index: 1 },
-                    })),
-                }),
-                "http_request_streaming_callback" => {
-                    let token = Decode!(&arg, StreamingToken).unwrap();
-                    Encode!(&StreamingCallbackHttpResponse {
-                        body: chunk(token.index),
-                        token: (token.index + 1 < STREAMED_CHUNKS).then(|| StreamingToken {
-                            index: token.index + 1,
-                        }),
                     })
-                }
-                x => panic!("unexpected method {x}"),
-            }
-            .unwrap();
-
-            let reply = QueryResponse::Replied {
-                reply: ReplyResponse { arg: reply },
-                signatures: vec![],
-            };
-
-            Ok(Response::builder()
-                .header(http::header::CONTENT_TYPE, "application/cbor")
-                .body(Body::from(serde_cbor_2::to_vec(&reply).unwrap()))
-                .unwrap())
+                }),
+                upgrade: None,
+            })
+            .unwrap()
         }
     }
 
-    /// A body that the library didn't verify on a domain that requires verification is served
-    /// marked with [`UnverifiedResponse`] (which keeps it out of the cache) by default,
-    /// and rejected with `--ic-reject-unverified-responses`.
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for CallbackStreamingCanister {
+        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            let envelope = envelope(req).await;
+            match envelope.content.as_ref() {
+                EnvelopeContent::Call {
+                    canister_id,
+                    method_name,
+                    ..
+                } => {
+                    assert_eq!(method_name, "http_request_update");
+                    self.update_calls.fetch_add(1, Ordering::SeqCst);
+                    let reply = self.streaming_response(*canister_id);
+                    Ok(cbor_response(self.certifier.call_reply(&envelope, &reply)))
+                }
+                EnvelopeContent::Query {
+                    canister_id,
+                    method_name,
+                    arg,
+                    ..
+                } => Ok(query_reply(match method_name.as_str() {
+                    "http_request" if self.upgrade => Encode!(&StreamingHttpResponse {
+                        status_code: 200,
+                        headers: vec![],
+                        body: vec![],
+                        streaming_strategy: None,
+                        upgrade: Some(true),
+                    })
+                    .unwrap(),
+                    "http_request" => self.streaming_response(*canister_id),
+                    "http_request_streaming_callback" => {
+                        self.callbacks.fetch_add(1, Ordering::SeqCst);
+                        let token = Decode!(arg, StreamingToken).unwrap();
+                        Encode!(&StreamingCallbackHttpResponse {
+                            body: Self::chunk(token.index),
+                            token: (token.index + 1 < self.chunks).then(|| StreamingToken {
+                                index: token.index + 1,
+                            }),
+                        })
+                        .unwrap()
+                    }
+                    x => panic!("unexpected method {x}"),
+                })),
+                EnvelopeContent::ReadState { .. } => Ok(generate_response(16)),
+            }
+        }
+    }
+
+    /// The library doesn't verify a body streamed with callbacks that doesn't end within
+    /// `--ic-max-verified-streamed-body-size`: here the first chunk (6 bytes) is within the limit,
+    /// the first callback brings it over. On a domain that requires verification it's served
+    /// marked with [`UnverifiedResponse`] (which keeps it out of the cache) by default, and
+    /// rejected with `--ic-reject-unverified-responses`.
     /// Its headers with side effects are removed only with `--ic-strip-uncertified-headers`.
     #[tokio::test]
     async fn test_router_unverified_response() {
-        let canister = Arc::new(CallbackStreamingCanister);
-        let body = (0..STREAMED_CHUNKS)
-            .map(|x| format!("chunk{x}"))
-            .collect::<Vec<_>>()
-            .concat();
+        let canister = Arc::new(CallbackStreamingCanister::default());
 
         for strip in [false, true] {
             // The canister's CORS headers are passed on with `--cors-canister-passthrough`
-            let mut args = vec!["--cors-canister-passthrough"];
+            let mut args = vec![
+                "--cors-canister-passthrough",
+                "--ic-max-verified-streamed-body-size",
+                "8",
+            ];
             if strip {
                 args.push("--ic-strip-uncertified-headers");
             }
@@ -1258,19 +1361,407 @@ mod test {
                 );
                 assert!(resp.headers().get("cdn-cache-control").is_none());
                 assert!(resp.headers().get(CONNECTION).is_none());
-                assert_eq!(to_bytes(resp.into_body(), 1024).await.unwrap(), body);
+                assert_eq!(
+                    to_bytes(resp.into_body(), 1024).await.unwrap(),
+                    canister.body()
+                );
             }
         }
 
-        let (mut router, host) =
-            setup_test_router_with_verification(canister, &["--ic-reject-unverified-responses"])
-                .await;
+        let canister = Arc::new(CallbackStreamingCanister::default());
+        let (mut router, host) = setup_test_router_with_verification(
+            canister.clone(),
+            &[
+                "--ic-reject-unverified-responses",
+                "--ic-max-verified-streamed-body-size",
+                "8",
+            ],
+        )
+        .await;
         let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
             "backend_response_verification"
         );
+        // The rest of the body is never fetched
+        assert_eq!(canister.callbacks(), 1);
+    }
+
+    /// The library collects a body streamed with callbacks that ends within both
+    /// `--ic-max-verified-streamed-body-size` and `--ic-max-verified-streamed-body-callbacks`
+    /// (here the default ones, 10MiB and 10 callbacks) to verify it before it answers, whether
+    /// `--ic-reject-unverified-responses` is set or not, and rejects the response if
+    /// verification fails: here the body isn't certified. A body that doesn't end within the
+    /// callbacks is streamed without verification instead, like one over the size limit.
+    #[tokio::test]
+    async fn test_router_verified_streamed_body_limits() {
+        // (chunks, args, whether the body is streamed without verification)
+        let cases: [(u64, &[&str], bool); 3] = [
+            // ends with the 10th callback
+            (11, &[], false),
+            // ends with the 11th callback
+            (12, &[], true),
+            (
+                12,
+                &["--ic-max-verified-streamed-body-callbacks", "11"],
+                false,
+            ),
+        ];
+        for (chunks, args, unverified) in cases {
+            for strict in [false, true] {
+                let canister = Arc::new(CallbackStreamingCanister::new(chunks));
+                let mut args = args.to_vec();
+                if strict {
+                    args.push("--ic-reject-unverified-responses");
+                }
+                let case = format!("{chunks} chunks, {args:?}");
+                let (mut router, host) =
+                    setup_test_router_with_verification(canister.clone(), &args).await;
+
+                let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
+                if unverified && !strict {
+                    assert_eq!(resp.status(), StatusCode::OK, "{case}");
+                    assert!(
+                        resp.extensions().get::<UnverifiedResponse>().is_some(),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        to_bytes(resp.into_body(), 1024).await.unwrap(),
+                        canister.body(),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+                    assert_eq!(
+                        resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+                        "backend_response_verification",
+                        "{case}"
+                    );
+                }
+                // Only the callbacks that collect it are made for a rejected unverified body
+                let callbacks = if unverified && strict { 10 } else { chunks - 1 };
+                assert_eq!(canister.callbacks(), callbacks, "{case}");
+            }
+        }
+    }
+
+    /// The certified reply of an update call that the query is upgraded to can stream the rest of
+    /// its body with callbacks, which are uncertified queries: the library streams them without
+    /// verification, whatever the limits for verified streamed bodies. On a domain that requires
+    /// verification the response is served marked with [`UnverifiedResponse`] by default, so
+    /// it's never cached, and rejected with `--ic-reject-unverified-responses`, before any
+    /// callback is made. A reply with the whole body is verified, and cached.
+    #[tokio::test]
+    async fn test_router_update_call_streamed_with_callbacks() {
+        let root_key = root_key_file();
+        let root_key = root_key.path().to_str().unwrap();
+
+        // (chunks, whether the body is streamed without verification)
+        for (chunks, unverified) in [(STREAMED_CHUNKS, true), (1, false)] {
+            let canister = Arc::new(CallbackStreamingCanister::upgrading(chunks));
+            let (mut router, host) =
+                setup_test_router_with_verification(canister.clone(), &["--ic-root-key", root_key])
+                    .await;
+
+            for _ in 0..2 {
+                let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
+                assert_eq!(
+                    resp.extensions().get::<UnverifiedResponse>().is_some(),
+                    unverified,
+                    "{chunks}"
+                );
+                assert_eq!(
+                    to_bytes(resp.into_body(), 1024).await.unwrap(),
+                    canister.body(),
+                    "{chunks}"
+                );
+            }
+            // A verified response is cached, so the update call is only made once
+            let requests = if unverified { 2 } else { 1 };
+            assert_eq!(canister.update_calls(), requests, "{chunks}");
+            assert_eq!(canister.callbacks(), requests * (chunks - 1), "{chunks}");
+        }
+
+        let canister = Arc::new(CallbackStreamingCanister::upgrading(STREAMED_CHUNKS));
+        let (mut router, host) = setup_test_router_with_verification(
+            canister.clone(),
+            &[
+                "--ic-root-key",
+                root_key,
+                "--ic-reject-unverified-responses",
+            ],
+        )
+        .await;
+        let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+            "backend_response_verification"
+        );
+        assert_eq!(canister.update_calls(), 1);
+        assert_eq!(canister.callbacks(), 0);
+    }
+
+    /// The fields of the canister's `http_request` argument that the fake ICs look at
+    #[derive(CandidType, Deserialize)]
+    struct HttpRequestArgs {
+        url: String,
+        headers: Vec<(String, String)>,
+    }
+
+    /// Fake IC whose canister asks for its query to be upgraded to an update call, whose
+    /// certified reply is a 206 response with the first half of [`Self::ASSET`]. It answers the
+    /// query for the rest (with `Range`) with a 206 response whose `Content-Range` v2 certifies.
+    #[derive(Debug, Default)]
+    struct StitchedUpdateCanister {
+        certifier: TestCertifier,
+        /// Number of update calls
+        update_calls: AtomicU64,
+        /// Number of `http_request` queries with `Range`
+        range_queries: AtomicU64,
+    }
+
+    impl StitchedUpdateCanister {
+        const ASSET: &[u8] = b"abcdef";
+
+        fn update_calls(&self) -> u64 {
+            self.update_calls.load(Ordering::SeqCst)
+        }
+
+        fn range_queries(&self) -> u64 {
+            self.range_queries.load(Ordering::SeqCst)
+        }
+
+        fn encode(status_code: u16, headers: Vec<(String, String)>, body: &[u8]) -> Vec<u8> {
+            Encode!(&StreamingHttpResponse {
+                status_code,
+                headers,
+                body: body.to_vec(),
+                streaming_strategy: None,
+                upgrade: None,
+            })
+            .unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for StitchedUpdateCanister {
+        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            let envelope = envelope(req).await;
+            match envelope.content.as_ref() {
+                EnvelopeContent::Call { method_name, .. } => {
+                    assert_eq!(method_name, "http_request_update");
+                    self.update_calls.fetch_add(1, Ordering::SeqCst);
+                    let reply = Self::encode(
+                        206,
+                        [
+                            ("Content-Type", "text/plain"),
+                            ("Cache-Control", "public, max-age=31536000"),
+                            ("Content-Range", "bytes 0-2/6"),
+                        ]
+                        .map(|(k, v)| (k.into(), v.into()))
+                        .to_vec(),
+                        &Self::ASSET[..3],
+                    );
+                    Ok(cbor_response(self.certifier.call_reply(&envelope, &reply)))
+                }
+                EnvelopeContent::Query {
+                    canister_id,
+                    method_name,
+                    arg,
+                    ..
+                } => {
+                    assert_eq!(method_name, "http_request");
+                    let request = Decode!(arg, HttpRequestArgs).unwrap();
+                    let range = request
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("range"));
+                    let Some((_, range)) = range else {
+                        return Ok(query_reply(
+                            Encode!(&StreamingHttpResponse {
+                                status_code: 200,
+                                headers: vec![],
+                                body: vec![],
+                                streaming_strategy: None,
+                                upgrade: Some(true),
+                            })
+                            .unwrap(),
+                        ));
+                    };
+                    assert_eq!(range, "bytes=3-");
+                    self.range_queries.fetch_add(1, Ordering::SeqCst);
+
+                    let mut response = ic_http_certification::HttpResponse::builder()
+                        .with_status_code(ic_http_certification::StatusCode::PARTIAL_CONTENT)
+                        .with_headers(vec![("Content-Range".into(), "bytes 3-5/6".into())])
+                        .with_body(&Self::ASSET[3..])
+                        .build();
+                    self.certifier.certify_v2_response(
+                        *canister_id,
+                        &request.url,
+                        &mut response,
+                        &["content-range"],
+                    );
+                    Ok(query_reply(Self::encode(
+                        206,
+                        response.headers().to_vec(),
+                        response.body(),
+                    )))
+                }
+                EnvelopeContent::ReadState { .. } => Ok(generate_response(16)),
+            }
+        }
+    }
+
+    /// The certified reply of an update call can be the first part of an asset, a 206 response,
+    /// whose other parts the library fetches with range queries and verifies one by one (each
+    /// certifies its `Content-Range`). It's served as a verified response, whether
+    /// `--ic-reject-unverified-responses` is set or not, although no response verification
+    /// version applies to the whole of it. (Being streamed, its size isn't known in advance,
+    /// so the cache doesn't store it anyway.)
+    #[tokio::test]
+    async fn test_router_update_call_stitched_with_ranges() {
+        let root_key = root_key_file();
+        let root_key = root_key.path().to_str().unwrap();
+
+        for strict in [false, true] {
+            let canister = Arc::new(StitchedUpdateCanister::default());
+            let mut args = vec!["--ic-root-key", root_key];
+            if strict {
+                args.push("--ic-reject-unverified-responses");
+            }
+            let (mut router, host) =
+                setup_test_router_with_verification(canister.clone(), &args).await;
+
+            let resp = get(&mut router, &format!("http://{host}/"), &[]).await;
+            assert!(
+                resp.extensions().get::<UnverifiedResponse>().is_none(),
+                "{args:?}"
+            );
+            assert_eq!(
+                to_bytes(resp.into_body(), 1024).await.unwrap(),
+                StitchedUpdateCanister::ASSET,
+                "{args:?}"
+            );
+            assert_eq!(canister.update_calls(), 1, "{args:?}");
+            assert_eq!(canister.range_queries(), 1, "{args:?}");
+        }
+    }
+
+    /// Fake IC whose canister answers `http_request` with a body that response verification v1
+    /// certifies as the whole asset, with `status_code` and `content_range` (if set)
+    #[derive(Debug, Default)]
+    struct V1Canister {
+        status_code: u16,
+        content_range: Option<&'static str>,
+        certifier: TestCertifier,
+        /// Number of `http_request` queries
+        queries: AtomicU64,
+    }
+
+    impl V1Canister {
+        const BODY: &[u8] = b"hello";
+
+        fn queries(&self) -> u64 {
+            self.queries.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ClientHttp<Full<Bytes>> for V1Canister {
+        async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
+            let envelope = envelope(req).await;
+            let EnvelopeContent::Query {
+                canister_id,
+                method_name,
+                ..
+            } = envelope.content.as_ref()
+            else {
+                return Ok(generate_response(16));
+            };
+            assert_eq!(method_name, "http_request");
+            self.queries.fetch_add(1, Ordering::SeqCst);
+
+            let mut headers = vec![self.certifier.certify_v1(*canister_id, "/", Self::BODY)];
+            headers.extend(
+                self.content_range
+                    .map(|x| ("Content-Range".to_string(), x.to_string())),
+            );
+            Ok(query_reply(
+                Encode!(&StreamingHttpResponse {
+                    status_code: self.status_code,
+                    headers,
+                    body: Self::BODY.to_vec(),
+                    streaming_strategy: None,
+                    upgrade: None,
+                })
+                .unwrap(),
+            ))
+        }
+    }
+
+    /// A body that v1 certifies as the whole asset, relabeled as the first part of a larger one
+    /// with a 206 response to a request without `Range`: v1 certifies neither the status code
+    /// nor `Content-Range`, so the library doesn't fetch the rest of the claimed asset, and the
+    /// response is rejected as unverifiable whether `--ic-reject-unverified-responses` is set or
+    /// not. Without any `Content-Range` it's malformed instead: there's no range to verify.
+    /// The same body with a 200 status code is verified and served.
+    #[tokio::test]
+    async fn test_router_relabeled_v1_partial_response() {
+        let root_key = root_key_file();
+        let root_key = root_key.path().to_str().unwrap();
+
+        // (status code, Content-Range, error cause if rejected)
+        let cases = [
+            (
+                206,
+                Some("bytes 0-4/1000"),
+                Some("backend_response_verification"),
+            ),
+            (206, None, Some("backend_http_gateway")),
+            (200, None, None),
+        ];
+        for (status_code, content_range, cause) in cases {
+            for strict in [false, true] {
+                let canister = Arc::new(V1Canister {
+                    status_code,
+                    content_range,
+                    ..Default::default()
+                });
+                let mut args = vec!["--ic-root-key", root_key];
+                if strict {
+                    args.push("--ic-reject-unverified-responses");
+                }
+                let case = format!("{status_code} {content_range:?}, {args:?}");
+                let (mut router, host) =
+                    setup_test_router_with_verification(canister.clone(), &args).await;
+
+                let resp = request(&mut router, &format!("http://{host}/"), &[]).await;
+                if let Some(cause) = cause {
+                    assert_ne!(resp.status(), StatusCode::OK, "{case}");
+                    assert_eq!(
+                        resp.headers().get(X_IC_ERROR_CAUSE).unwrap(),
+                        cause,
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(resp.status(), StatusCode::OK, "{case}");
+                    assert!(
+                        resp.extensions().get::<UnverifiedResponse>().is_none(),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        to_bytes(resp.into_body(), 1024).await.unwrap(),
+                        V1Canister::BODY,
+                        "{case}"
+                    );
+                }
+                // The rest of the claimed asset is never requested
+                assert_eq!(canister.queries(), 1, "{case}");
+            }
+        }
     }
 
     /// No response of a canister, certified or not (here on a domain that doesn't require
