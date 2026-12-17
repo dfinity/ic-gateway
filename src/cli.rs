@@ -890,6 +890,34 @@ mod test {
         Cli::parse_from(args);
     }
 
+    /// Custom domains are set up only if their options are given: the defaults of the others
+    /// (e.g. `--custom-domains-canister-min-download-interval`) don't turn them on
+    #[test]
+    fn test_custom_domains_are_opt_in() {
+        assert!(Cli::parse_from(["ic-gateway"]).custom_domains.is_none());
+
+        let cli = Cli::parse_from([
+            "ic-gateway",
+            "--custom-domains-ic-identity",
+            "identity.pem",
+            "--custom-domains-canister-id",
+            "aaaaa-aa",
+            "--custom-domains-cloudflare-token",
+            "token",
+            "--custom-domains-encryption-key",
+            "key",
+            "--custom-domains-acme-account",
+            "account.json",
+        ]);
+        let custom_domains = cli.custom_domains.unwrap();
+        assert_eq!(
+            custom_domains.custom_domains_canister_min_download_interval,
+            Duration::from_secs(30)
+        );
+        // Follows the CA of the ACME account
+        assert_eq!(custom_domains.custom_domains_acme_caa_issuers, None);
+    }
+
     #[test]
     fn test_reject_unverified_responses_is_opt_in() {
         assert!(

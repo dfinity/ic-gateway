@@ -37,7 +37,7 @@ hostname = "0.4.2"
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-ic-bn-lib = { version = "0.12", features = [
+ic-bn-lib = { version = "0.13", features = [
     "acme-dns",
     "cert-providers",
     "lb",

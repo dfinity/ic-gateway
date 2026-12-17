@@ -61,7 +61,7 @@ yanked = "deny"
 
 [[advisories.ignore]]
 id = "RUSTSEC-2026-0620"
-reason = "curve25519-dalek 4.1.3 builds its AVX-512 backend only with a nightly compiler, and ic-gateway is built with stable Rust (rust-toolchain.toml, and repro-env.lock for releases). It comes from ic-ed25519 0.6 through ic-agent 0.50, which ic-bn-lib 0.12, ic-http-gateway-protocol 0.9 and imcp2 0.9 use. ic-agent 0.51 moves to ic-ed25519 0.7, which uses the fixed curve25519-dalek 5.1, but it needs releases of those crates on ic-agent 0.51, and thiserror 2.0.21, which pocket-ic 16.x's =2.0.18 keeps out."
+reason = "curve25519-dalek 4.1.3 builds its AVX-512 backend only with a nightly compiler, and ic-gateway is built with stable Rust (rust-toolchain.toml, and repro-env.lock for releases). It comes from ic-ed25519 0.6 through ic-agent 0.50, which ic-bn-lib 0.13, ic-http-gateway-protocol 0.9 and imcp2 0.9 use. ic-agent 0.51 moves to ic-ed25519 0.7, which uses the fixed curve25519-dalek 5.1, but it needs releases of those crates on ic-agent 0.51, and thiserror 2.0.21, which pocket-ic 16.x's =2.0.18 keeps out."
 allow = ["ed25519-dalek", "ic-ed25519"]
 expiry = "2027-03-31"
 
@@ -79,7 +79,7 @@ expiry = "2027-03-31"
 
 [[advisories.ignore]]
 id = "RUSTSEC-2021-0127"
-reason = "serde_cbor is unmaintained. ic-agent and ic-transport-types 0.50 (through ic-bn-lib 0.12, ic-http-gateway-protocol 0.9 and imcp2 0.9) and pocket-ic 16.x (directly and through ic-transport-types 0.49) still depend on it. ic-agent and ic-transport-types 0.51 have moved to serde_cbor_2."
+reason = "serde_cbor is unmaintained. ic-agent and ic-transport-types 0.50 (through ic-bn-lib 0.13, ic-http-gateway-protocol 0.9 and imcp2 0.9) and pocket-ic 16.x (directly and through ic-transport-types 0.49) still depend on it. ic-agent and ic-transport-types 0.51 have moved to serde_cbor_2."
 allow = ["ic-agent", "ic-transport-types", "pocket-ic"]
 expiry = "2027-03-31"
 

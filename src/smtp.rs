@@ -16,6 +16,7 @@ use ic_bn_lib::{
         SessionMeta,
         ic::{
             self, DestCanister, ReceivesIcSmtpNotifications, delivery_agent::IcSmtpDeliveryAgent,
+            upload::IcSmtpUploadConfig,
         },
         inbound::{SessionConfig, SessionError, SessionTlsMode},
         server::Server,
@@ -236,16 +237,30 @@ pub fn setup_smtp_server(
         MessageAuthenticator::new(ResolverConfig::from(&cli.dns), ResolverOpts::from(&cli.dns))
             .context("unable to create SMTP Message Authenticator")?;
 
-    let ic_delivery_agent = Arc::new(IcSmtpDeliveryAgent::new_with_agent(
-        ic_agent,
-        custom_domains,
-        http_client,
-        &cli.smtp_server.smtp_server_ic_base_domain,
-        cli.smtp_server.smtp_server_canister_cache_ttl,
-        cli.smtp_server.smtp_server_canister_cache_capacity,
-        ic::Metrics::new(registry),
-        notification_handler,
-    ));
+    let upload_cfg = IcSmtpUploadConfig::try_from(&cli.smtp_server)
+        .context("unable to parse SMTP delivery options")?;
+
+    let ic_delivery_agent = Arc::new(
+        IcSmtpDeliveryAgent::new_with_agent(
+            ic_agent,
+            custom_domains,
+            http_client,
+            &cli.smtp_server.smtp_server_ic_base_domain,
+            cli.smtp_server.smtp_server_canister_cache_ttl,
+            cli.smtp_server.smtp_server_canister_cache_capacity,
+            ic::Metrics::new(registry),
+            notification_handler,
+        )
+        // Mail addressed to `<canister id>.<domain>` is only accepted for these domains
+        .with_recipient_domains(
+            cli.smtp_server
+                .smtp_server_ic_recipient_domains
+                .iter()
+                .cloned(),
+        )
+        // The delivery calls' limits, sizes & timeouts, the agent's defaults otherwise
+        .with_upload_config(upload_cfg),
+    );
 
     cfg.authenticator = Arc::new(authenticator);
     cfg.delivery_agent = ic_delivery_agent.clone();
@@ -260,4 +275,53 @@ pub fn setup_smtp_server(
     tasks.add("smtp_server", Arc::new(smtp_server));
 
     Ok(vector)
+}
+
+#[cfg(test)]
+mod test {
+    use clap::Parser;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse_from(
+            [
+                "ic-gateway",
+                "--smtp-server-listen",
+                "127.0.0.1:25",
+                "--smtp-server-hostname",
+                "smtp.example.com",
+            ]
+            .iter()
+            .chain(args),
+        )
+    }
+
+    /// The SMTP server's options convert to the configs of the session and of the delivery
+    /// agent, which are checked for consistency
+    #[test]
+    fn test_smtp_options() {
+        let cli = parse(&[]);
+        SessionConfig::try_from(&cli.smtp_server).unwrap();
+        IcSmtpUploadConfig::try_from(&cli.smtp_server).unwrap();
+        assert_eq!(
+            cli.smtp_server.smtp_server_ic_recipient_domains,
+            ["icp0.io", "ic0.app", "raw.icp0.io", "raw.ic0.app"]
+                .map(|x| x.parse::<fqdn::FQDN>().unwrap())
+        );
+
+        let cli = parse(&[
+            "--smtp-server-ic-upload-chunk-size",
+            "512KB",
+            "--smtp-server-ic-delivery-timeout",
+            "2m",
+        ]);
+        let upload_cfg = IcSmtpUploadConfig::try_from(&cli.smtp_server).unwrap();
+        assert_eq!(upload_cfg.chunk_size, 512 * 1024);
+        assert_eq!(upload_cfg.delivery_timeout, Duration::from_secs(120));
+
+        // Inconsistent ones are refused
+        let cli = parse(&["--smtp-server-ic-upload-client-concurrency", "16"]);
+        assert!(IcSmtpUploadConfig::try_from(&cli.smtp_server).is_err());
+    }
 }
