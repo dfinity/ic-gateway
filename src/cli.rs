@@ -249,8 +249,9 @@ pub struct Ic {
 
     /// Reject responses on certified (non-raw) domains that the HTTP gateway library returned
     /// without verifying them, i.e. bodies streamed with the legacy callback strategy that don't
-    /// end within `--ic-max-verified-streamed-body-size` or callback chunks following an update
-    /// call (they're uncertified queries).
+    /// end within `--ic-max-verified-streamed-body-size` or
+    /// `--ic-max-verified-streamed-body-callbacks`, or callback chunks following an update call
+    /// (they're uncertified queries).
     /// They get a 503 response verification error instead. By default such responses are served
     /// as unverified responses, i.e. with `Cache-Control: no-store`, never cached and, with
     /// `--ic-strip-uncertified-headers`, without the headers that have side effects.
@@ -265,14 +266,23 @@ pub struct Ic {
     /// The body is collected before the response is served: up to this many bytes, plus one
     /// streamed chunk (see `--ic-response-max-size`), are held in memory for each such response,
     /// and verifying them takes a copy.
-    /// Collecting it takes one query call per chunk, one after the other, up to 1000 of them,
-    /// before the response head is sent, and within `--ic-request-timeout`: a body in many small
-    /// chunks delays the response, and fails with a `backend_timeout` error if collecting it
-    /// takes longer than that.
+    /// Collecting it takes one query call per chunk, one after the other, before the response
+    /// head is sent, so `--ic-max-verified-streamed-body-callbacks` limits them too.
     /// The default takes the bodies that the HTTP gateway library verified before it had this
     /// limit (the first chunk and 4 more), e.g. 5 chunks of the asset canister (1.9MB each).
     #[clap(env, long, default_value = "10MB", value_parser = parse_size_usize)]
     pub ic_max_verified_streamed_body_size: usize,
+
+    /// Most callbacks made to collect a body streamed with the legacy callback strategy to
+    /// verify it, see `--ic-max-verified-streamed-body-size`. They're query calls made one after
+    /// the other before the response head is sent, and within `--ic-request-timeout`, so a body
+    /// in many small chunks would otherwise delay the response, or fail with a `backend_timeout`
+    /// error if collecting it took longer than that. A body that doesn't end within them is
+    /// streamed without verification, like one over the size limit.
+    /// The default lets the size limit decide for chunks of about 1MB or more (e.g. the asset
+    /// canister's 1.9MB ones), while the wait before the response head stays bounded.
+    #[clap(env, long, default_value = "10")]
+    pub ic_max_verified_streamed_body_callbacks: usize,
 
     /// Lowest response verification version accepted on certified (non-raw) domains: 1 or 2.
     /// v1 certifies only the body, so whoever answers the query (an API boundary node or
@@ -312,7 +322,7 @@ pub struct Ic {
     /// for its result. Past it the request fails with a `backend_timeout` error.
     /// It also limits how long the Agent polls for the result of such update calls.
     /// It covers getting the response (its head), which includes collecting a body streamed with
-    /// the legacy callback strategy to verify it (see `--ic-max-verified-streamed-body-size`),
+    /// the legacy callback strategy to verify it (see `--ic-max-verified-streamed-body-callbacks`),
     /// not streaming its body afterwards: that's paced by the client, and each chunk that it
     /// takes to fetch is bounded by the HTTP client's timeouts (`--http-client-timeout`), so
     /// large assets can take longer to download.
@@ -891,6 +901,21 @@ mod test {
             Cli::parse_from(["ic-gateway", "--ic-reject-unverified-responses"])
                 .ic
                 .ic_reject_unverified_responses
+        );
+    }
+
+    #[test]
+    fn test_max_verified_streamed_body_callbacks() {
+        let parse = |args: &[&str]| {
+            Cli::parse_from(std::iter::once(&"ic-gateway").chain(args))
+                .ic
+                .ic_max_verified_streamed_body_callbacks
+        };
+
+        assert_eq!(parse(&[]), 10);
+        assert_eq!(
+            parse(&["--ic-max-verified-streamed-body-callbacks", "20"]),
+            20
         );
     }
 

@@ -448,7 +448,8 @@ pub fn stop_ic_gateway(process: &mut Child) {
 }
 
 /// Limit for verified streamed bodies of both ic-gateways: between the sizes of the 6mb and 10mb
-/// test assets, the default one (10 MiB) would just take the 10mb asset
+/// test assets, the default one (10 MiB) would just take the 10mb asset. Both end within the
+/// default limit on callbacks (10): they're 4 and 6 chunks of 1.9MB.
 const MAX_VERIFIED_STREAMED_BODY_SIZE: &str = "8MB";
 
 pub struct TestEnv {

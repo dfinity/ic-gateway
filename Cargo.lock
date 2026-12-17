@@ -3394,6 +3394,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-extra",
+ "base64 0.22.1",
  "bytes",
  "candid",
  "clap",
@@ -3410,8 +3411,10 @@ dependencies = [
  "http-body-util",
  "httptest",
  "ic-bn-lib",
+ "ic-certification 4.0.2",
  "ic-http-certification",
  "ic-http-gateway-protocol",
+ "ic-verify-bls-signature",
  "imcp2",
  "isbot",
  "itertools 0.15.0",
@@ -3470,9 +3473,9 @@ dependencies = [
 
 [[package]]
 name = "ic-http-gateway-protocol"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ba08e2d4263e34ead667cc06f888c3c9b1d7dbb7c1de7beb4b9baf6fcde6df0"
+checksum = "4e0137a6d2fd9acb4538227146769a074b7e204617e1358cea1db7282dcd62cf"
 dependencies = [
  "bytes",
  "candid",

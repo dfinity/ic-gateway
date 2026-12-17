@@ -401,3 +401,140 @@ pub async fn setup_test_router_with_verification(
 
     (router, domains[0].clone())
 }
+
+/// Certificates for the responses of a fake IC, signed with a test root key.
+/// Only built for tests, since it uses dev-dependencies.
+#[cfg(test)]
+pub mod certifier {
+    use std::{
+        fmt,
+        io::Write,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+    use candid::Principal;
+    use ic_bn_lib::ic_transport_types::{Envelope, TransportCallResponse, to_request_id};
+    use ic_certification::{Certificate, HashTree, fork, labeled, leaf};
+    use ic_verify_bls_signature::PrivateKey;
+    use sha2::{Digest, Sha256};
+    use tempfile::NamedTempFile;
+
+    /// The DER prefix of a BLS12-381 root public key
+    const DER_PREFIX: &[u8] = b"\x30\x81\x82\x30\x1d\x06\x0d\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x01\x02\x01\x06\x0c\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x02\x01\x03\x61\x00";
+
+    /// Signs certificates with a fixed test key, whose public key the gateway is given with
+    /// `--ic-root-key` (see [`TestCertifier::root_key_file`])
+    pub struct TestCertifier {
+        key: PrivateKey,
+    }
+
+    impl fmt::Debug for TestCertifier {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("TestCertifier").finish_non_exhaustive()
+        }
+    }
+
+    impl Default for TestCertifier {
+        fn default() -> Self {
+            let mut key = [0; PrivateKey::BYTES];
+            key[PrivateKey::BYTES - 1] = 42;
+            Self {
+                key: PrivateKey::deserialize(&key).unwrap(),
+            }
+        }
+    }
+
+    impl TestCertifier {
+        /// Writes the DER-encoded root key to verify the certificates with to a file, to pass
+        /// to the gateway with `--ic-root-key`
+        #[must_use]
+        pub fn root_key_file(&self) -> NamedTempFile {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(&[DER_PREFIX, &self.key.public_key().serialize()].concat())
+                .unwrap();
+            file
+        }
+
+        /// Returns a CBOR-encoded certificate of `tree`, whose labels must sort before "time",
+        /// for the current time
+        fn certificate_of(&self, tree: HashTree) -> Vec<u8> {
+            let mut time = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap();
+            let mut time_leb128 = vec![];
+            loop {
+                let byte = u8::try_from(time & 0x7f).unwrap();
+                time >>= 7;
+                if time == 0 {
+                    time_leb128.push(byte);
+                    break;
+                }
+                time_leb128.push(byte | 0x80);
+            }
+
+            let tree = fork(tree, labeled("time", leaf(time_leb128)));
+            let message = [b"\x0Dic-state-root".as_slice(), &tree.digest()].concat();
+            let signature = self.key.sign(&message).serialize().to_vec();
+            serde_cbor_2::to_vec(&Certificate {
+                tree,
+                signature,
+                delegation: None,
+            })
+            .unwrap()
+        }
+
+        /// Returns the response verification v1 header (`IC-Certificate`) that certifies `body`
+        /// as the asset at `path` of `canister_id`. v1 certifies neither the status code nor
+        /// any other header.
+        #[must_use]
+        pub fn certify_v1(
+            &self,
+            canister_id: Principal,
+            path: &str,
+            body: &[u8],
+        ) -> (String, String) {
+            let tree: HashTree = labeled(
+                "http_assets",
+                labeled(path.as_bytes(), leaf(Sha256::digest(body).to_vec())),
+            );
+            let certificate = self.certificate_of(labeled(
+                "canister",
+                labeled(
+                    canister_id.as_slice(),
+                    labeled("certified_data", leaf(tree.digest().to_vec())),
+                ),
+            ));
+            (
+                "IC-Certificate".into(),
+                format!(
+                    "certificate=:{}:, tree=:{}:",
+                    BASE64.encode(certificate),
+                    BASE64.encode(serde_cbor_2::to_vec(&tree).unwrap())
+                ),
+            )
+        }
+
+        /// Returns the CBOR-encoded response of the `call` endpoint to the update call in
+        /// `envelope`: a certificate stating that the call was replied to with `reply`
+        #[must_use]
+        pub fn call_reply(&self, envelope: &Envelope, reply: &[u8]) -> Vec<u8> {
+            let request_id = to_request_id(envelope.content.as_ref()).unwrap();
+            let certificate = self.certificate_of(labeled(
+                "request_status",
+                labeled(
+                    &request_id[..],
+                    fork(
+                        labeled("reply", leaf(reply.to_vec())),
+                        labeled("status", leaf(b"replied".to_vec())),
+                    ),
+                ),
+            ));
+            serde_cbor_2::to_vec(&TransportCallResponse::Replied { certificate }).unwrap()
+        }
+    }
+}

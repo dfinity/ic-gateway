@@ -15,7 +15,7 @@ use ic_bn_lib::{
     },
     ic_agent::{AgentError, agent::RejectCode},
 };
-use ic_http_gateway_protocol::HttpGatewayError;
+use ic_http_gateway_protocol::{HttpGatewayError, UNCERTIFIED_CONTENT_RANGE_ERROR};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
 use strum::{Display, IntoStaticStr};
@@ -341,15 +341,12 @@ impl From<HttpGatewayError> for ErrorCause {
 /// the other invalid responses only in the message.
 /// That's a 206 response to a request without `Range` whose `Content-Range` isn't covered by
 /// its verification (e.g. one verified with v1), so it can't be stitched with the other chunks.
-/// It's matched by the whole of the library's message, which is fixed: other messages quote the
-/// canister's `Content-Range` (e.g. `Invalid Content-Range header '...'`), so a canister could
-/// make them contain any part of it.
-/// Should the library's wording change, these would be reported as `HttpGateway` errors:
-/// their error cause and page would differ, but they'd still be rejected.
+/// It's matched by the whole of the library's message, which it exports: other messages quote
+/// the canister's `Content-Range` (e.g. `Invalid Content-Range header '...'`), so a canister
+/// could make them contain any part of it. A 206 response without `Content-Range` at all is
+/// a malformed one, not an unverifiable one: it has a message of its own.
 fn rejected_as_unverifiable(message: &str) -> bool {
-    message
-        == "missing Content-Range header in 206 response, or it is not covered by response \
-            verification"
+    message == UNCERTIFIED_CONTENT_RANGE_ERROR
 }
 
 impl From<anyhow::Error> for ErrorCause {
@@ -962,10 +959,7 @@ mod test {
                 ae.to_string(),
             )
         };
-        let (cause, details) = invalid_response(
-            "missing Content-Range header in 206 response, or it is not covered by response \
-             verification",
-        );
+        let (cause, details) = invalid_response(UNCERTIFIED_CONTENT_RANGE_ERROR);
         assert_eq!(
             cause,
             ErrorCause::Backend(BackendError::ResponseVerification(details))
@@ -975,9 +969,10 @@ mod test {
              2vxsx-fae",
             "unexpected StreamingStrategy in 206 response",
             "Invalid Content-Range header 'foo'",
+            // Malformed rather than unverifiable: there's no range to verify
+            "missing Content-Range header in 206 response",
             // The canister's own Content-Range, which the library quotes, can't make it one
-            "Invalid Content-Range header 'missing Content-Range header in 206 response, or it \
-             is not covered by response verification'",
+            &format!("Invalid Content-Range header '{UNCERTIFIED_CONTENT_RANGE_ERROR}'"),
             "Invalid bytes spec in Content-Range header 'Response Verification'",
         ] {
             let (cause, details) = invalid_response(msg);
