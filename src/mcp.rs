@@ -36,10 +36,10 @@ use imcp2::{
 };
 use itertools::Itertools;
 use prometheus::Registry;
-use tokio::{net::TcpListener, time::timeout};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
-use tracing::warn;
+use tracing::{error, warn};
 use url::Url;
 
 use crate::{
@@ -147,7 +147,7 @@ impl Run for McpWrapper {
             )))
         });
 
-        token.cancelled().await;
+        let peer_server = wait_for_shutdown(&token, peer_server).await;
 
         // Tell the running deploys to stop and give them a (bounded) time to answer
         // with the canisters they've created before the MCP transport is cancelled.
@@ -179,15 +179,66 @@ impl Run for McpWrapper {
         }
 
         peer_token.cancel();
-        if let Some(v) = peer_server
-            && timeout(PEER_DRAIN_TIMEOUT, v).await.is_err()
-        {
-            warn!("MCP: the connections of the deploy fleet had not closed in time");
+        if let Some(v) = peer_server {
+            close_peer_server(v, PEER_DRAIN_TIMEOUT).await;
         }
 
         // Also detaches the server from the shared sessions which stops their sync loop
         self.mcp.shutdown();
         Ok(())
+    }
+}
+
+/// Waits until the shutdown is requested.
+///
+/// Returns the task that serves the other gateways of the deploy fleet if it still runs then.
+/// It only ends when it's told to, so if it does it before that then it has failed: the other
+/// gateways can't forward the deploy requests here anymore. That's reported, the MCP sessions
+/// of this gateway's own clients are served on.
+async fn wait_for_shutdown(
+    token: &CancellationToken,
+    peer_server: Option<JoinHandle<()>>,
+) -> Option<JoinHandle<()>> {
+    let Some(mut peer_server) = peer_server else {
+        token.cancelled().await;
+        return None;
+    };
+
+    tokio::select! {
+        biased;
+
+        () = token.cancelled() => Some(peer_server),
+
+        res = &mut peer_server => {
+            match res {
+                Ok(()) => error!(
+                    "MCP: the listener of the deploy fleet has stopped, \
+                    the other gateways can't forward the deploy requests here"
+                ),
+                Err(e) => error!(
+                    "MCP: the listener of the deploy fleet has failed, \
+                    the other gateways can't forward the deploy requests here: {e}"
+                ),
+            }
+
+            token.cancelled().await;
+            None
+        }
+    }
+}
+
+/// Waits for the task that serves the other gateways of the deploy fleet to end, once it was
+/// told to stop. If it doesn't do it in time then it's aborted along with the connections
+/// that it still holds, so that nothing of it outlives the MCP server.
+async fn close_peer_server(mut peer_server: JoinHandle<()>, within: Duration) {
+    match timeout(within, &mut peer_server).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("MCP: the listener of the deploy fleet has failed while closing: {e}"),
+        Err(_) => {
+            warn!("MCP: the connections of the deploy fleet had not closed in time");
+            peer_server.abort();
+            let _ = peer_server.await;
+        }
     }
 }
 
@@ -1071,6 +1122,68 @@ mod test {
         // A fleet can't be set up without the shared sessions
         let cli = parse_cli(&fleet_args(PEERS, "gw-a")).unwrap();
         assert!(setup_fleet(&cli.mcp, None, "https://mcp.example.com").is_err());
+    }
+
+    /// A peer server that fails
+    fn failing() -> JoinHandle<()> {
+        tokio::spawn(async { panic!("the peer server has failed") })
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_shutdown() {
+        const SHORT: Duration = Duration::from_millis(50);
+
+        // Without a peer server it's just the shutdown that is waited for
+        let token = CancellationToken::new();
+        let mut wait = Box::pin(wait_for_shutdown(&token, None));
+        assert!(timeout(SHORT, &mut wait).await.is_err());
+        token.cancel();
+        assert!(wait.await.is_none());
+
+        // The peer server that still runs at the shutdown is given back to be closed
+        let token = CancellationToken::new();
+        let server = tokio::spawn(std::future::pending::<()>());
+        let mut wait = Box::pin(wait_for_shutdown(&token, Some(server)));
+        assert!(timeout(SHORT, &mut wait).await.is_err());
+        token.cancel();
+        let server = wait.await.expect("the peer server was not given back");
+        assert!(!server.is_finished());
+        server.abort();
+
+        // The one that has ended or failed before that doesn't end the wait:
+        // the MCP server has to be shut down in the same way when the time comes.
+        for server in [tokio::spawn(async {}), failing()] {
+            let token = CancellationToken::new();
+            let mut wait = Box::pin(wait_for_shutdown(&token, Some(server)));
+            assert!(timeout(SHORT, &mut wait).await.is_err());
+            token.cancel();
+            assert!(wait.await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_close_peer_server() {
+        const LONG: Duration = Duration::from_secs(30);
+
+        // The peer server that ends in time (or fails doing so) is only waited for
+        let token = CancellationToken::new();
+        let server = tokio::spawn(token.clone().cancelled_owned());
+        token.cancel();
+        close_peer_server(server, LONG).await;
+        close_peer_server(failing(), LONG).await;
+
+        // The one that doesn't is aborted: nothing that it holds is left behind
+        let held = Arc::new(());
+        let server = tokio::spawn({
+            let held = held.clone();
+            async move {
+                std::future::pending::<()>().await;
+                drop(held);
+            }
+        });
+        assert_eq!(Arc::strong_count(&held), 2);
+        close_peer_server(server, Duration::from_millis(50)).await;
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[tokio::test]
