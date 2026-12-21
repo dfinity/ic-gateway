@@ -3,6 +3,8 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
+#[cfg(feature = "mcp")]
+use candid::Principal;
 use clap::{Args, Parser, builder::RangedU64ValueParser};
 use fqdn::FQDN;
 use http::{HeaderName, HeaderValue, Uri};
@@ -878,6 +880,100 @@ pub struct McpCli {
     /// Maximum time each sync plugin run may take from start to finish, waiting included
     #[clap(env, long, default_value = "10m", value_parser = parse_duration)]
     pub mcp_deploy_plugin_max_wall_clock: Duration,
+
+    /// How long an `icp_deploy` MCP call follows its deploy before it answers with how far the
+    /// deploy has got. The deploy itself runs on, and the same call made again follows it.
+    /// Keep it under the time that the MCP clients give a tool call (a minute for the hosted
+    /// AI products), with room for the answer to travel.
+    #[clap(env, long, default_value = "25s", value_parser = parse_duration)]
+    pub mcp_deploy_answer_within: Duration,
+
+    /// How long an MCP deploy may last before it's interrupted. No call holds a deploy, so
+    /// nothing else ends one that hangs, and it would occupy one of
+    /// `--mcp-deploy-max-concurrent` forever.
+    #[clap(env, long, default_value = "30m", value_parser = parse_duration)]
+    pub mcp_deploy_max_duration: Duration,
+
+    /// Canister ID of the MCP session canister. Enables the sharing of the MCP sessions between
+    /// all the gateways that point to the same canister, so that any of them can serve any
+    /// step of a sign-in and any request of a signed-in client (no session affinity needed).
+    /// The gateways must have the same `--mcp-public-url`, `--mcp-url-path` and
+    /// `--mcp-ii-instance`, otherwise they'd refuse each other's sessions.
+    /// Without it the sessions are kept in the memory of the gateway that created them.
+    #[clap(
+        env,
+        long,
+        requires = "mcp_ii_instance",
+        requires = "mcp_shared_ic_identity",
+        requires = "mcp_shared_keys_file"
+    )]
+    pub mcp_shared_canister_id: Option<Principal>,
+
+    /// Path to a PEM file with an IC identity (secp256k1) that the gateway calls the MCP
+    /// session canister with. Its principal must be in the canister's list of authorized
+    /// principals. It must not be a controller of the canister.
+    /// Required if `--mcp-shared-canister-id` is set.
+    #[clap(env, long, requires = "mcp_shared_canister_id")]
+    pub mcp_shared_ic_identity: Option<PathBuf>,
+
+    /// Path to a file with the keyring that the shared MCP sessions are sealed with (the
+    /// canister never sees them in the clear). It consists of `kid:key` entries separated by
+    /// commas or newlines, where `kid` is a number in 1..=255 and `key` is 32 bytes in Base64.
+    /// New sessions are sealed with the first key whose key check is published in the canister.
+    /// It must be the same on all the gateways that share the sessions.
+    /// Required if `--mcp-shared-canister-id` is set.
+    #[clap(env, long, requires = "mcp_shared_canister_id")]
+    pub mcp_shared_keys_file: Option<PathBuf>,
+
+    /// Maximum number of the shared MCP sessions that the gateway mirrors from the canister
+    /// (about 300 bytes each). Past it the sessions that expire the soonest are dropped from
+    /// the mirror, they're read from the canister again on their next use.
+    #[clap(env, long, default_value = "500000", value_parser = RangedU64ValueParser::<usize>::new().range(1000..=5_000_000))]
+    pub mcp_shared_mirror_cap: usize,
+
+    /// Maximum number of the shared MCP sessions that the gateway keeps opened at once.
+    /// At the limit a session that was idle for 15 minutes makes room for a new one, and if
+    /// all of them are active then the requests of the new ones get a 503.
+    #[clap(env, long, default_value = "50000", value_parser = RangedU64ValueParser::<usize>::new().range(100..=500_000))]
+    pub mcp_shared_adopted_cap: usize,
+
+    /// Gateways that run the MCP deploys together (the deploy fleet), this one included, as a
+    /// comma-separated list of `name=https://host:port` where `host:port` is where the
+    /// `--mcp-deploy-peer-listen` of that gateway is reached. The names (`[a-z0-9-]`, up to 32
+    /// characters) and the list must be the same on all the gateways.
+    /// An MCP deploy consists of several requests which need the state (the uploaded bundle)
+    /// that only one gateway has, so without session affinity they would fail. In a fleet
+    /// each gateway forwards such requests to the gateway that has the state, and each
+    /// uploaded bundle is copied to several gateways so that a deploy survives a restart.
+    /// The gateways authenticate each other with the keys derived from
+    /// `--mcp-shared-keys-file`, so it requires `--mcp-shared-canister-id`.
+    #[clap(
+        env,
+        long,
+        requires = "mcp_shared_canister_id",
+        requires = "mcp_deploy_self",
+        requires = "mcp_deploy_peer_listen"
+    )]
+    pub mcp_deploy_peers: Option<String>,
+
+    /// Name of this gateway in `--mcp-deploy-peers`.
+    /// Required if `--mcp-deploy-peers` is set.
+    #[clap(env, long, requires = "mcp_deploy_peers")]
+    pub mcp_deploy_self: Option<String>,
+
+    /// Where to listen for the requests of the other gateways from `--mcp-deploy-peers`.
+    /// It speaks mutual TLS with the keys derived from `--mcp-shared-keys-file`, the gateway's
+    /// certificates aren't involved. It must be reachable by the other gateways.
+    /// Required if `--mcp-deploy-peers` is set.
+    #[clap(env, long, requires = "mcp_deploy_peers")]
+    pub mcp_deploy_peer_listen: Option<SocketAddr>,
+
+    /// How many gateways of `--mcp-deploy-peers` hold each uploaded MCP deploy bundle, the one
+    /// that received it included. 1 keeps no copies.
+    /// The copies count against `--mcp-deploy-max-stored-size` of the gateways that hold them,
+    /// so size it for about this many times of what one gateway needs for its own deploys.
+    #[clap(env, long, default_value = "3", value_parser = clap::value_parser!(u8).range(1..))]
+    pub mcp_deploy_upload_copies: u8,
 }
 
 #[cfg(test)]

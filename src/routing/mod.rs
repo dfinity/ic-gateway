@@ -198,6 +198,7 @@ pub async fn setup_router(
     http_client: Arc<dyn Client>,
     http_client_hyper: Arc<dyn ClientHttp<Full<Bytes>>>,
     #[cfg(feature = "mcp")] ic_agent: Agent,
+    #[cfg(feature = "mcp")] mcp_shared_agent: Option<Agent>,
     route_provider: Arc<dyn RouteProvider>,
     registry: &Registry,
     shutdown_token: CancellationToken,
@@ -534,8 +535,15 @@ pub async fn setup_router(
             cli.mcp.mcp_public_url.as_ref().unwrap(),
         );
 
-        let state = mcp::setup_mcp(&cli.mcp, ic_agent.clone(), registry, &mut *tasks)
-            .context("unable to set up MCP")?;
+        let state = mcp::setup_mcp(
+            &cli.mcp,
+            ic_agent.clone(),
+            mcp_shared_agent,
+            registry,
+            &mut *tasks,
+        )
+        .await
+        .context("unable to set up MCP")?;
 
         Some(from_fn_with_state(Arc::new(state), mcp::middleware))
     } else {

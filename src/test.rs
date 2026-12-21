@@ -213,6 +213,8 @@ async fn setup_test_router_inner(
         http_client_hyper,
         #[cfg(feature = "mcp")]
         Agent::builder().with_url("https://foo").build().unwrap(),
+        #[cfg(feature = "mcp")]
+        None,
         Arc::new(route_provider),
         &Registry::new(),
         CancellationToken::new(),

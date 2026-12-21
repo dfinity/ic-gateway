@@ -329,6 +329,13 @@ pub async fn main(
     .await
     .context("unable to create agent for subnets info fetcher")?;
 
+    // Create IC Agent for use by MCP to share the sessions through the session canister, if enabled
+    #[cfg(feature = "mcp")]
+    let mcp_shared_agent =
+        crate::mcp::create_shared_agent(cli, http_service_ll.clone(), route_provider.clone())
+            .await
+            .context("unable to create an IC Agent for MCP shared sessions")?;
+
     // Create a routing table manager that handles per-subnet information fetching
     let routing_table_manager = if cli.misc.disable_routing_table_fetcher {
         None
@@ -377,6 +384,8 @@ pub async fn main(
         http_client_hyper_ll,
         #[cfg(feature = "mcp")]
         ic_agent.clone(),
+        #[cfg(feature = "mcp")]
+        mcp_shared_agent,
         route_provider.clone(),
         &registry,
         shutdown_token.clone(),
