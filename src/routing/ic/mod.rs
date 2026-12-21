@@ -121,6 +121,30 @@ pub async fn create_agent(
     identity: Option<Secp256k1Identity>,
     max_polling_time: Option<Duration>,
 ) -> Result<Agent, Error> {
+    create_agent_with_query_verification(
+        cli,
+        http_service,
+        route_provider,
+        identity,
+        max_polling_time,
+        cli.ic.ic_enable_replica_signed_queries,
+    )
+    .await
+}
+
+/// Same as `create_agent`, but with the verification of the query signatures stated.
+///
+/// `create_agent` takes it from `--ic-enable-replica-signed-queries`, which is off by default
+/// since the HTTP gateway protocol verifies the responses by their certificates anyway.
+/// That isn't the case for the other users of the queries.
+pub async fn create_agent_with_query_verification(
+    cli: &Cli,
+    http_service: Arc<dyn HttpService>,
+    route_provider: Arc<dyn RouteProvider>,
+    identity: Option<Secp256k1Identity>,
+    max_polling_time: Option<Duration>,
+    verify_query_signatures: bool,
+) -> Result<Agent, Error> {
     let mut builder = Agent::builder()
         .with_arc_http_middleware(http_service)
         // Just some very large number
@@ -128,7 +152,7 @@ pub async fn create_agent(
         .with_max_response_body_size(cli.ic.ic_response_max_size)
         .with_max_tcp_error_retries(cli.ic.ic_request_retries)
         .with_arc_route_provider(route_provider)
-        .with_verify_query_signatures(cli.ic.ic_enable_replica_signed_queries);
+        .with_verify_query_signatures(verify_query_signatures);
 
     if let Some(identity) = identity {
         builder = builder.with_identity(identity);
