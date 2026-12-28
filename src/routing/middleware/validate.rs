@@ -83,6 +83,13 @@ impl ValidateState {
     }
 }
 
+/// Marks the requests whose canister was resolved from their referer, in their extensions.
+///
+/// The URL of such a request doesn't lead to that canister by itself. So it can't be handed
+/// to something that fetches the page by its URL, like the prerenderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanisterFromReferer;
+
 /// What the request's authority resolves to
 #[derive(Debug, Clone)]
 struct Resolution {
@@ -90,6 +97,8 @@ struct Resolution {
     authority: Option<FQDN>,
     /// The domain of the authority, with the canister if there's one, or why there's none
     lookup: Result<DomainLookup, ErrorCause>,
+    /// Whether the canister is the one that the referer names
+    from_referer: bool,
 }
 
 impl Resolution {
@@ -117,22 +126,28 @@ fn resolve(state: &ValidateState, request: &Request) -> Resolution {
         return Resolution {
             authority: None,
             lookup: Err(ErrorCause::Client(ClientError::NoAuthority)),
+            from_referer: false,
         };
     };
 
-    let lookup = resolve_domain(state, &authority, request);
+    let (lookup, from_referer) = match resolve_domain(state, &authority, request) {
+        Ok((lookup, from_referer)) => (Ok(lookup), from_referer),
+        Err(e) => (Err(e), false),
+    };
 
     Resolution {
         authority: Some(authority),
         lookup,
+        from_referer,
     }
 }
 
+/// Returns the lookup of the authority, and whether its canister comes from the referer
 fn resolve_domain(
     state: &ValidateState,
     authority: &FQDN,
     request: &Request,
-) -> Result<DomainLookup, ErrorCause> {
+) -> Result<(DomainLookup, bool), ErrorCause> {
     // Resolve the domain
     let mut lookup = state
         .resolver
@@ -145,7 +160,7 @@ fn resolve_domain(
             .map_err(|e| ErrorCause::Canister(CanisterError::IdIncorrect(e.to_string())))?;
     }
 
-    if state.canister_id_from_referer && lookup.canister_id.is_none() {
+    let from_referer = if state.canister_id_from_referer && lookup.canister_id.is_none() {
         lookup.canister_id = request
             .headers()
             .get(REFERER)
@@ -155,9 +170,13 @@ fn resolve_domain(
                 canister_id_from_referer_host(&url)
                     .or_else(|| canister_id_from_referer_query_params(&url))
             });
-    }
 
-    Ok(lookup)
+        lookup.canister_id.is_some()
+    } else {
+        false
+    };
+
+    Ok((lookup, from_referer))
 }
 
 /// Returns `true` for the IC API calls that are made to a canister, which is in their path
@@ -251,7 +270,11 @@ pub async fn middleware(
     next: Next,
 ) -> Result<impl IntoResponse, ErrorCause> {
     // Use what `resolve_middleware` resolved, if it did
-    let Resolution { authority, lookup } = request
+    let Resolution {
+        authority,
+        lookup,
+        from_referer,
+    } = request
         .extensions_mut()
         .remove::<Resolution>()
         .unwrap_or_else(|| resolve(&state, &request));
@@ -286,6 +309,9 @@ pub async fn middleware(
         });
 
         request.extensions_mut().insert(CanisterId(v));
+        if from_referer {
+            request.extensions_mut().insert(CanisterFromReferer);
+        }
     }
 
     let request_type = request
@@ -532,6 +558,8 @@ mod test {
     #[derive(Debug)]
     struct Seen {
         canister_id: Option<CanisterId>,
+        /// Whether the request was marked with `CanisterFromReferer`
+        from_referer: bool,
         ctx: Option<Arc<RequestCtx>>,
         flags: Option<DomainFlags>,
         response: Response,
@@ -546,6 +574,9 @@ mod test {
                 // Echo what the middleware injected back out via extensions
                 if let Some(v) = request.extensions().get::<CanisterId>().copied() {
                     resp.extensions_mut().insert(("seen_canister_id", v));
+                }
+                if let Some(v) = request.extensions().get::<CanisterFromReferer>().copied() {
+                    resp.extensions_mut().insert(v);
                 }
                 if let Some(v) = request.extensions().get::<Arc<RequestCtx>>().cloned() {
                     resp.extensions_mut().insert(("seen_ctx", v));
@@ -568,6 +599,10 @@ mod test {
                 .extensions_mut()
                 .remove::<(&str, CanisterId)>()
                 .map(|x| x.1),
+            from_referer: response
+                .extensions_mut()
+                .remove::<CanisterFromReferer>()
+                .is_some(),
             ctx: response
                 .extensions_mut()
                 .remove::<(&str, Arc<RequestCtx>)>()
@@ -779,6 +814,7 @@ mod test {
         );
         let seen = run(st.clone(), req).await.unwrap();
         assert_eq!(seen.canister_id, Some(CanisterId(canister_id)));
+        assert!(seen.from_referer);
 
         // Falling back to the referer query params
         let mut req = request("known.example.com", "/");
@@ -789,6 +825,7 @@ mod test {
         );
         let seen = run(st.clone(), req).await.unwrap();
         assert_eq!(seen.canister_id, Some(CanisterId(canister_id)));
+        assert!(seen.from_referer);
 
         // A garbage referer resolves to nothing, and (unlike the query param path)
         // is not an error
@@ -798,6 +835,33 @@ mod test {
                 .insert(REFERER, HeaderValue::from_str(referer).unwrap());
             let seen = run(st.clone(), req).await.unwrap();
             assert_eq!(seen.canister_id, None, "referer {referer}");
+            assert!(!seen.from_referer, "referer {referer}");
+        }
+
+        // The canister of the domain or of the query isn't from the referer, whatever that names
+        let other = principal!("rwlgt-iiaaa-aaaaa-aaaaa-cai");
+        for (st, path) in [
+            (
+                ValidateState::new(
+                    Arc::new(TestResolver(Some(lookup(Some(other), None)))),
+                    true,
+                    true,
+                ),
+                "/".to_string(),
+            ),
+            (
+                ValidateState::new(Arc::new(TestResolver(Some(lookup(None, None)))), true, true),
+                format!("/?canisterId={other}"),
+            ),
+        ] {
+            let mut req = request("known.example.com", &path);
+            req.headers_mut().insert(
+                REFERER,
+                HeaderValue::from_str(&format!("http://{canister_id}.example.com/app")).unwrap(),
+            );
+            let seen = run(st, req).await.unwrap();
+            assert_eq!(seen.canister_id, Some(CanisterId(other)), "{path}");
+            assert!(!seen.from_referer, "{path}");
         }
 
         // Disabled -> ignored

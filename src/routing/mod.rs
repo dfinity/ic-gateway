@@ -1037,6 +1037,150 @@ mod test {
         assert_eq!(uris[0].host(), Some("renderer.test"));
     }
 
+    /// A request whose canister comes from its referer is served by that canister, also to
+    /// the bots: the renderer would fetch the URL, which doesn't lead to the canister. So the
+    /// WAF rules for the canister apply to what gets to it, not to a render of something else.
+    #[tokio::test]
+    async fn test_prerender_skips_canister_from_referer() {
+        use http::header::{REFERER, USER_AGENT};
+        use ic_bn_lib::http::middleware::waf::{Ruleset, WafCli};
+
+        const PASSED: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+        const OTHER: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
+        const EVIL: StatusCode = StatusCode::IM_A_TEAPOT;
+
+        fn request(host: &str, path: &str, referer: Option<&str>) -> Request {
+            let mut req = plain_request(Method::GET, host, path);
+            req.headers_mut().insert(
+                USER_AGENT,
+                HeaderValue::from_static("Googlebot/2.1 (+http://www.google.com/bot.html)"),
+            );
+            // Caught by the last rule, unless an earlier one applies
+            req.headers_mut()
+                .insert("x-evil", HeaderValue::from_static("1"));
+            if let Some(v) = referer {
+                req.headers_mut().insert(
+                    REFERER,
+                    HeaderValue::from_str(&format!("https://{v}.icp0.io/")).unwrap(),
+                );
+            }
+            req
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let waf = WafLayer::new_from_cli(
+            &WafCli {
+                waf_enable: true,
+                waf_api: true,
+                waf_url: None,
+                waf_file: None,
+                waf_interval: Duration::from_secs(10),
+                waf_fail_open: None,
+            },
+            None,
+        )
+        .unwrap();
+        let ruleset: Ruleset = serde_json::from_value(serde_json::json!({
+            "requests": [
+                {"action": "pass", "match": {"canister_ids": [PASSED]}},
+                {"action": "block:418", "match": {"headers": [{"name": "x-evil", "regex": "^1$"}]}},
+            ]
+        }))
+        .unwrap();
+        assert!(waf.set_ruleset(ruleset));
+
+        let client = Arc::new(RenderRecordingClient::default());
+        let mut tasks = TaskManager::new();
+        let (mut router, _) = crate::test::setup_test_router_with_waf(
+            &mut tasks,
+            client.clone(),
+            &[
+                "--domain-canister-id-from-query-params",
+                "--domain-canister-id-from-referer",
+                "--prerender-domains",
+                "ic0.app",
+                "--prerender-url",
+                "http://renderer.test/render",
+                "--prerender-secret",
+                "s3cret",
+            ],
+            Some(waf),
+        )
+        .await;
+
+        let rendered = || {
+            let uris = std::mem::take(&mut *client.0.lock().unwrap());
+            uris.into_iter()
+                .filter(|x| x.host() == Some("renderer.test"))
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // The canister is from the referer: the exempted one serves the request itself,
+        // on the hosts that are prerendered otherwise
+        for host in ["foo.ic0.app", "ic0.app"] {
+            let resp = router
+                .call(request(host, "/page", Some(PASSED)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+            assert!(resp.headers().get("x-pre-rendered").is_none(), "{host}");
+            assert_eq!(
+                resp.headers().get("x-ic-canister-id").unwrap(),
+                PASSED,
+                "{host}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(body.len(), 512, "{host}");
+            assert_eq!(rendered(), Vec::<String>::new(), "{host}");
+
+            // ...and the one that isn't exempted doesn't get there at all
+            let resp = router
+                .call(request(host, "/page", Some(OTHER)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), EVIL, "{host}");
+            assert_eq!(rendered(), Vec::<String>::new(), "{host}");
+        }
+
+        // The canister is in the URL: that's what the renderer gets, so the page is the canister's
+        for (host, path, url) in [
+            (
+                format!("{PASSED}.ic0.app"),
+                "/page".to_string(),
+                format!("https%3A%2F%2F{PASSED}.ic0.app%2Fpage"),
+            ),
+            (
+                "ic0.app".to_string(),
+                format!("/page?canisterId={PASSED}"),
+                format!("https%3A%2F%2Fic0.app%2Fpage%3FcanisterId%3D{PASSED}"),
+            ),
+            // The referer doesn't matter then
+            (
+                format!("{PASSED}.ic0.app"),
+                "/page".to_string(),
+                format!("https%3A%2F%2F{PASSED}.ic0.app%2Fpage"),
+            ),
+        ] {
+            let resp = router
+                .call(request(&host, &path, Some(OTHER)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}{path}");
+            assert_eq!(
+                resp.headers().get("x-pre-rendered").unwrap(),
+                "1",
+                "{host}{path}"
+            );
+            assert_eq!(
+                rendered(),
+                vec![format!("http://renderer.test/render?url={url}")],
+                "{host}{path}"
+            );
+        }
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn test_mcp() {

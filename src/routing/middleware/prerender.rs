@@ -26,7 +26,10 @@ use tokio::time::timeout;
 use tracing::info;
 use url::Url;
 
-use crate::routing::{RequestCtx, middleware::is_bot::IsBot};
+use crate::routing::{
+    RequestCtx,
+    middleware::{is_bot::IsBot, validate::CanisterFromReferer},
+};
 
 const HEADER_SECRET: HeaderName = hname!("x-worker-secret");
 const HEADER_X_PRE_RENDERED: HeaderName = hname!("x-pre-rendered");
@@ -130,6 +133,13 @@ impl PrerenderState {
         let Some(ctx) = request.extensions().get::<Arc<RequestCtx>>() else {
             return false;
         };
+
+        // The renderer fetches the page by its URL. That doesn't lead to the canister if it
+        // came from the referer of the request, so it's not that canister's page that would
+        // be rendered: the canister serves such a request itself.
+        if request.extensions().get::<CanisterFromReferer>().is_some() {
+            return false;
+        }
 
         if ctx
             .authority
@@ -406,6 +416,11 @@ mod tests {
             &Uri::from_static("http://foo/script.php"),
             &make_request(true, fqdn!("foo.caffeine.xyz"), Method::POST)
         ));
+
+        // the canister is from the referer
+        let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+        req.extensions_mut().insert(CanisterFromReferer);
+        assert!(!state.should_render(&Uri::from_static("http://foo/script.php"), &req));
 
         // draft
         assert!(!state.should_render(
