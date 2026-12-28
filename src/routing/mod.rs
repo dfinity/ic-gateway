@@ -27,6 +27,7 @@ use ic_bn_lib::{
     http::{
         Client, ClientHttp,
         cache::CacheBuilder,
+        extract_authority,
         middleware::{request_meta, waf::WafLayer},
         shed::{
             ShardedOptions, ShedResponse, TypeExtractor,
@@ -152,9 +153,79 @@ pub struct RequestCtx {
     pub request_type: RequestType,
 }
 
-impl RequestCtx {
-    fn is_base_domain(&self) -> bool {
-        !self.domain.custom && self.authority == self.domain.name
+/// Returns `true` if the authority is one of our base domains itself:
+/// not a subdomain of it, and not a custom domain
+fn is_base_domain(authority: &FQDN, domain: &Domain) -> bool {
+    !domain.custom && *authority == domain.name
+}
+
+/// Returns `true` if the request is for the hostname, by the authority that it's routed by
+pub fn is_for_hostname<B>(request: &http::Request<B>, hostname: &str) -> bool {
+    extract_authority(request).is_some_and(|x| x.eq_ignore_ascii_case(hostname))
+}
+
+/// Where a request goes that doesn't match any of the routes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Our own API: everything on its hostname, and the health check on the base domains
+    Api,
+    /// Custom domains API
+    CustomDomains,
+    /// Redirect to the dashboard
+    Dashboard,
+    /// HTTP->IC handler: the only one of these that is a request to a canister
+    Http,
+}
+
+/// Decides where the requests go that don't match any of the routes.
+///
+/// Shared by the router and `validate::resolve_middleware`: the latter has to tell before
+/// the WAF whether a request goes to a canister, and they mustn't disagree on that.
+#[derive(Debug, Clone, Default, derive_new::new)]
+pub struct FallbackRouting {
+    /// Hostname of our own API, if it's enabled
+    api_hostname: Option<FQDN>,
+    /// Whether the custom domains API is served
+    custom_domains: bool,
+}
+
+impl FallbackRouting {
+    pub fn route(
+        &self,
+        authority: &FQDN,
+        domain: &Domain,
+        path: &str,
+        has_canister: bool,
+    ) -> Fallback {
+        // Check if API is enabled & the request's host matches API hostname
+        if self.api_hostname.as_ref().is_some_and(|x| x == authority) {
+            return Fallback::Api;
+        }
+
+        let base_domain = is_base_domain(authority, domain);
+
+        // If the custom domains are enabled and the request came to the base domain
+        if self.custom_domains && base_domain && path.starts_with("/custom-domains") {
+            return Fallback::CustomDomains;
+        }
+
+        // Required for bootstrapping of the dynamic routing feature in agent-rs
+        if path.starts_with("/health") && base_domain {
+            return Fallback::Api;
+        }
+
+        // Redirect to the dashboard if the request is to the root of the base domain
+        // or to a bare "raw" subdomain w/o canister id.
+        // Do so only if canister id wasn't resolved.
+        if path == "/"
+            && (base_domain || authority.labels().next().is_some_and(|x| x == "raw"))
+            && !has_canister
+        {
+            return Fallback::Dashboard;
+        }
+
+        // Otherwise request goes to the HTTP->IC handler
+        Fallback::Http
     }
 }
 
@@ -495,10 +566,10 @@ pub async fn setup_router(
             .with_state(state_handler),
     );
 
-    let validate_state = ValidateState::new(
-        domain_resolver,
-        cli.domain.domain_canister_id_from_query_params,
-        cli.domain.domain_canister_id_from_referer,
+    // Where the requests go that match none of the routes
+    let fallback_routing = FallbackRouting::new(
+        cli.api.api_hostname.clone(),
+        custom_domains_router.is_some(),
     );
 
     // Request type state for alternate error domain configuration
@@ -512,7 +583,7 @@ pub async fn setup_router(
     // concurrency limit) so that they apply to MCP too, but before the domain validation since
     // the MCP hostname isn't one of the domains that we serve.
     #[cfg(feature = "mcp")]
-    let mcp_mw = if let Some(v) = &cli.mcp.mcp_ii_instance {
+    let (mcp_mw, mcp_hostname) = if let Some(v) = &cli.mcp.mcp_ii_instance {
         use crate::mcp;
 
         warn!(
@@ -530,12 +601,25 @@ pub async fn setup_router(
         .await
         .context("unable to set up MCP")?;
 
-        Some(from_fn_with_state(Arc::new(state), mcp::middleware))
+        let hostname = state.hostname().to_string();
+
+        (
+            Some(from_fn_with_state(Arc::new(state), mcp::middleware)),
+            Some(hostname),
+        )
     } else {
-        None
+        (None, None)
     };
     #[cfg(not(feature = "mcp"))]
-    let mcp_mw: Option<tower::layer::util::Identity> = None;
+    let (mcp_mw, mcp_hostname): (Option<tower::layer::util::Identity>, Option<String>) =
+        (None, None);
+
+    let validate_state = ValidateState::new(
+        domain_resolver,
+        cli.domain.domain_canister_id_from_query_params,
+        cli.domain.domain_canister_id_from_referer,
+    )
+    .with_services(fallback_routing.clone(), mcp_hostname);
 
     // Common layers for all routes
     let common_layers = ServiceBuilder::new()
@@ -572,8 +656,6 @@ pub async fn setup_router(
             is_bot::middleware,
         ));
 
-    let api_hostname = cli.api.api_hostname.clone();
-
     let custom_domains_router = custom_domains_router.map(|x| {
         Router::new()
             .nest("/custom-domains", x)
@@ -594,43 +676,25 @@ pub async fn setup_router(
         .nest("/api/v4", router_api_v4)
         .fallback(
             |Extension(ctx): Extension<Arc<RequestCtx>>, request: Request| async move {
-                // Check if API is enabled & the request's host matches API hostname
-                if api_hostname.is_some_and(|x| x == ctx.authority) {
-                    return router_api.oneshot(request).await;
+                let target = fallback_routing.route(
+                    &ctx.authority,
+                    &ctx.domain,
+                    request.uri().path(),
+                    request.extensions().get::<CanisterId>().is_some(),
+                );
+
+                match (target, custom_domains_router) {
+                    (Fallback::Api, _) => router_api.oneshot(request).await,
+                    (Fallback::CustomDomains, Some(v)) => v.oneshot(request).await,
+                    (Fallback::Dashboard, _) => Ok(Redirect::temporary(
+                        "https://dashboard.internetcomputer.org/",
+                    )
+                    .into_response()),
+                    // `CustomDomains` only comes if there's a router for them
+                    (Fallback::Http | Fallback::CustomDomains, _) => {
+                        router_http.oneshot(request).await
+                    }
                 }
-
-                let path = request.uri().path();
-                let canister_id = request.extensions().get::<CanisterId>();
-
-                // If the custom domains are enabled and the request came to the base domain
-                if let Some(v) = custom_domains_router
-                    && ctx.is_base_domain()
-                    && path.starts_with("/custom-domains")
-                {
-                    return v.oneshot(request).await;
-                }
-
-                // Required for bootstrapping of the dynamic routing feature in agent-rs
-                if path.starts_with("/health") && ctx.is_base_domain() {
-                    return router_api.oneshot(request).await;
-                }
-
-                // Redirect to the dashboard if the request is to the root of the base domain
-                // or to a bare "raw" subdomain w/o canister id.
-                // Do so only if canister id wasn't resolved.
-                if path == "/"
-                    && (ctx.is_base_domain()
-                        || ctx.authority.labels().next().is_some_and(|x| x == "raw"))
-                    && canister_id.is_none()
-                {
-                    return Ok(
-                        Redirect::temporary("https://dashboard.internetcomputer.org/")
-                            .into_response(),
-                    );
-                }
-
-                // Otherwise request goes to the HTTP->IC handler
-                router_http.oneshot(request).await
             },
         )
         .layer(common_layers);
@@ -1386,6 +1450,115 @@ mod test {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    #[test]
+    fn test_fallback_routing() {
+        use fqdn::fqdn;
+
+        let domain = |name: &str, custom: bool| Domain {
+            name: fqdn!(name),
+            custom,
+            http: true,
+            api: true,
+        };
+        let base = domain("ic0.app", false);
+        let custom = domain("foo.bar", true);
+
+        let all = FallbackRouting::new(Some(fqdn!("admin.ic0.app")), true);
+        let none = FallbackRouting::default();
+
+        for (routing, authority, domain, path, has_canister, expected) in [
+            // Everything on the API hostname, if there's one
+            (&all, "admin.ic0.app", &base, "/", false, Fallback::Api),
+            (&all, "admin.ic0.app", &base, "/foo", true, Fallback::Api),
+            (
+                &all,
+                "admin.ic0.app",
+                &base,
+                "/custom-domains/v1/x",
+                true,
+                Fallback::Api,
+            ),
+            (&none, "admin.ic0.app", &base, "/foo", true, Fallback::Http),
+            // Custom domains API on the base domain, if it's served
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/custom-domains/v1/x",
+                false,
+                Fallback::CustomDomains,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/custom-domains/v1/x",
+                true,
+                Fallback::CustomDomains,
+            ),
+            (
+                &none,
+                "ic0.app",
+                &base,
+                "/custom-domains/v1/x",
+                true,
+                Fallback::Http,
+            ),
+            (
+                &all,
+                "aaaaa-aa.ic0.app",
+                &base,
+                "/custom-domains/v1/x",
+                true,
+                Fallback::Http,
+            ),
+            (
+                &all,
+                "foo.bar",
+                &custom,
+                "/custom-domains/v1/x",
+                true,
+                Fallback::Http,
+            ),
+            // Health check on the base domain
+            (&all, "ic0.app", &base, "/health", false, Fallback::Api),
+            (&all, "ic0.app", &base, "/health", true, Fallback::Api),
+            (&none, "ic0.app", &base, "/health", true, Fallback::Api),
+            (
+                &all,
+                "aaaaa-aa.ic0.app",
+                &base,
+                "/health",
+                true,
+                Fallback::Http,
+            ),
+            (&all, "foo.bar", &custom, "/health", true, Fallback::Http),
+            // Dashboard for the root of the base domain and of a bare `raw`, without a canister
+            (&all, "ic0.app", &base, "/", false, Fallback::Dashboard),
+            (&all, "raw.ic0.app", &base, "/", false, Fallback::Dashboard),
+            (&all, "ic0.app", &base, "/", true, Fallback::Http),
+            (&all, "raw.ic0.app", &base, "/", true, Fallback::Http),
+            (&all, "ic0.app", &base, "/foo", false, Fallback::Http),
+            (&all, "foo.bar", &custom, "/", false, Fallback::Http),
+            // The rest is for the HTTP->IC handler
+            (&all, "aaaaa-aa.ic0.app", &base, "/", true, Fallback::Http),
+            (
+                &all,
+                "aaaaa-aa.ic0.app",
+                &base,
+                "/foo",
+                true,
+                Fallback::Http,
+            ),
+        ] {
+            assert_eq!(
+                routing.route(&fqdn!(authority), domain, path, has_canister),
+                expected,
+                "{authority}{path} {has_canister}"
+            );
+        }
+    }
+
     /// The WAF rules on the canister apply to the requests that are routed to it: over HTTP,
     /// however the canister was resolved, and to the IC API calls for it
     #[tokio::test]
@@ -1432,8 +1605,12 @@ mod test {
             &[
                 "--domain-canister-id-from-query-params",
                 "--domain-canister-id-from-referer",
+                "--api-hostname",
+                "admin.ic0.app",
+                "--api-token",
+                "deadbeef",
             ],
-            Some(waf),
+            Some(waf.clone()),
         )
         .await;
 
@@ -1495,6 +1672,44 @@ mod test {
                 "/foo.js".to_string(),
                 Some(PASSED),
                 None,
+            ),
+            // What doesn't go to a canister isn't exempted by the one that it names,
+            // nor blocked by it: the health check and our API
+            (
+                "ic0.app".to_string(),
+                format!("/health?canisterId={PASSED}"),
+                None,
+                Some(EVIL),
+            ),
+            (
+                "ic0.app".to_string(),
+                "/health".to_string(),
+                Some(PASSED),
+                Some(EVIL),
+            ),
+            (
+                "ic0.app".to_string(),
+                format!("/health?canisterId={BLOCKED}"),
+                Some(BLOCKED),
+                Some(EVIL),
+            ),
+            (
+                "admin.ic0.app".to_string(),
+                "/health".to_string(),
+                Some(PASSED),
+                Some(EVIL),
+            ),
+            (
+                "admin.ic0.app".to_string(),
+                format!("/foo?canisterId={PASSED}"),
+                None,
+                Some(EVIL),
+            ),
+            (
+                "admin.ic0.app".to_string(),
+                format!("/foo?canisterId={BLOCKED}"),
+                None,
+                Some(EVIL),
             ),
             // No rule for the canister, or no canister
             (host(OTHER), "/".to_string(), None, Some(EVIL)),
@@ -1603,6 +1818,55 @@ mod test {
                     );
                 }
             }
+        }
+
+        // Neither is what MCP gets, on a hostname that resolves like the canisters' ones
+        #[cfg(feature = "mcp")]
+        {
+            let mut tasks = TaskManager::new();
+            let (mut router, _) = setup_test_router_with_waf(
+                &mut tasks,
+                Arc::new(TestClient(512)),
+                &[
+                    "--domain-canister-id-from-query-params",
+                    "--domain-canister-id-from-referer",
+                    "--mcp-ii-instance",
+                    "prod",
+                    "--mcp-public-url",
+                    "https://mcp.ic0.app",
+                    "--mcp-state-dir",
+                    "/tmp/ic-gateway-test-mcp-state-waf-canister",
+                    "--mcp-root-redirect",
+                    "https://internetcomputer.org/mcp",
+                ],
+                Some(waf),
+            )
+            .await;
+
+            for (method, path, referer) in [
+                (Method::GET, "/".to_string(), Some(PASSED)),
+                (Method::GET, format!("/?canisterId={PASSED}"), None),
+                (
+                    Method::GET,
+                    format!("/?canisterId={BLOCKED}"),
+                    Some(BLOCKED),
+                ),
+                (Method::POST, api(PASSED), None),
+                (Method::POST, api(BLOCKED), None),
+            ] {
+                let resp = router
+                    .call(request(method, "mcp.ic0.app", &path, referer))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), EVIL, "{path} {referer:?}");
+            }
+
+            // The canisters next to it are still matched
+            let resp = router
+                .call(request(Method::GET, &host(BLOCKED), "/", None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), BLOCK);
         }
     }
 

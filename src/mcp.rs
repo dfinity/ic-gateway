@@ -20,7 +20,6 @@ use http::{
     header::{CACHE_CONTROL, CONTENT_TYPE},
 };
 use ic_bn_lib::{
-    http::extract_authority,
     ic_agent::{
         agent::{HttpService, route_provider::RouteProvider},
         identity::Secp256k1Identity,
@@ -44,7 +43,7 @@ use url::Url;
 
 use crate::{
     cli::{Cli, McpCli},
-    routing::ic::create_agent_with_query_verification,
+    routing::{ic::create_agent_with_query_verification, is_for_hostname},
 };
 
 /// Path on the MCP hostname that tells if the gateway can serve the shared MCP sessions
@@ -257,15 +256,21 @@ pub struct McpState {
     router: Router,
 }
 
+impl McpState {
+    /// Hostname that MCP is served on: it gets all the requests for it, see `middleware`
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+}
+
 pub async fn middleware(
     State(state): State<Arc<McpState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    // If the request is for the MCP hostname, route it to the MCP router directly
-    if let Some(authority) = extract_authority(&request)
-        && authority.eq_ignore_ascii_case(&state.hostname)
-    {
+    // If the request is for the MCP hostname, route it to the MCP router directly.
+    // `validate::resolve_middleware` checks the same to tell that it doesn't go to a canister.
+    if is_for_hostname(&request, &state.hostname) {
         return state.router.clone().oneshot(request).await.into_response();
     }
 

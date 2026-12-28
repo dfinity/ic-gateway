@@ -20,9 +20,10 @@ use ic_bn_lib::{
 use url::{Url, form_urlencoded};
 
 use crate::routing::{
-    CanisterId, ErrorCause, RequestCtx, RequestType,
+    CanisterId, ErrorCause, Fallback, FallbackRouting, RequestCtx, RequestType,
     domain::{DomainLookup, ResolvesDomain},
     error_cause::{CanisterError, ClientError, ERROR_CONTEXT},
+    is_for_hostname,
 };
 
 /// Returns the port of the request's authority, if it has one.
@@ -59,6 +60,26 @@ pub struct ValidateState {
     pub resolver: Arc<dyn ResolvesDomain>,
     pub canister_id_from_query_params: bool,
     pub canister_id_from_referer: bool,
+    /// Where the requests go that match none of the routes, see `with_services`
+    #[new(default)]
+    fallback: FallbackRouting,
+    /// Hostname that MCP is served on, if it's enabled
+    #[new(default)]
+    mcp_hostname: Option<String>,
+}
+
+impl ValidateState {
+    /// Sets what the gateway serves besides the canisters, for `resolve_middleware` to tell
+    /// which requests don't go to a canister. Without it all of them do that resolve to one.
+    pub fn with_services(
+        mut self,
+        fallback: FallbackRouting,
+        mcp_hostname: Option<String>,
+    ) -> Self {
+        self.fallback = fallback;
+        self.mcp_hostname = mcp_hostname;
+        self
+    }
 }
 
 /// What the request's authority resolves to
@@ -68,6 +89,22 @@ struct Resolution {
     authority: Option<FQDN>,
     /// The domain of the authority, with the canister if there's one, or why there's none
     lookup: Result<DomainLookup, ErrorCause>,
+}
+
+impl Resolution {
+    /// Canister that a request goes to that matches none of the routes: the one that was
+    /// resolved, if the request gets to the HTTP->IC handler. The rest of what's served there
+    /// (e.g. the health check) isn't a canister's, while the query or the referer of such
+    /// a request can name any canister.
+    fn fallback_canister_id(&self, fallback: &FallbackRouting, path: &str) -> Option<Principal> {
+        let (Some(authority), Ok(lookup)) = (&self.authority, &self.lookup) else {
+            return None;
+        };
+
+        lookup
+            .canister_id
+            .filter(|_| fallback.route(authority, &lookup.domain, path, true) == Fallback::Http)
+    }
 }
 
 /// Resolves the request's authority to a domain, and to a canister if it has one.
@@ -144,24 +181,41 @@ const fn is_canister_api(v: RequestTypeApi) -> bool {
 /// It never rejects the request. The WAF, and the layers between it and `middleware`, have
 /// to get the requests that don't resolve too: e.g. the MCP hostname isn't one of our domains.
 /// It's `middleware` that rejects them, and that sets the `CanisterId` for the handlers.
+///
+/// The requests that don't go to a canister get none, whatever they resolve to: a rule that
+/// exempts a canister would otherwise exempt e.g. a health check that names it in the referer.
 pub async fn resolve_middleware(
     State(state): State<ValidateState>,
     request: Request,
     next: Next,
 ) -> Response {
+    // MCP gets the requests for its hostname whichever route they match, see `mcp::middleware`
+    let is_mcp = state
+        .mcp_hostname
+        .as_deref()
+        .is_some_and(|x| is_for_hostname(&request, x));
+
     let resolution = resolve(&state, &request);
     let (mut parts, body) = request.into_parts();
 
     let canister_id = match parts.extensions.get::<RequestType>() {
-        // No route was matched, so it's handled as a request to the canister that the domain,
-        // the query or the referer resolve to
+        _ if is_mcp => None,
+
+        // No route was matched. If it's handled as a request to a canister, then it's the one
+        // that the domain, the query or the referer resolve to.
         None | Some(RequestType::Http) => {
-            resolution.lookup.as_ref().ok().and_then(|x| x.canister_id)
+            resolution.fallback_canister_id(&state.fallback, parts.uri.path())
         }
 
-        // The API call goes to the canister in its path, whichever one the above resolve to:
-        // otherwise e.g. a referer could name a canister that the rules exempt.
-        // Read like the handler does it, see `proxy::api_proxy`.
+        // The API call is routed by the effective canister ID in its path, whichever canister
+        // the above resolve to: otherwise e.g. a referer could name a canister that the rules
+        // exempt. Read like the handler does it, see `proxy::api_proxy`.
+        //
+        // It's the canister whose subnet gets the call, not always the one that the call is
+        // about: a call to the management canister, or a read of the subnet's state, also
+        // goes by the ID of some canister of the subnet. Telling these apart takes the body,
+        // which isn't read before the WAF. So a rule for a canister applies to all that's
+        // sent by its ID, the same as a rule on this path does.
         Some(RequestType::Api(v)) if is_canister_api(*v) => {
             RawPathParams::from_request_parts(&mut parts, &())
                 .await
@@ -1050,6 +1104,92 @@ mod test {
             assert_eq!(seen.response_canister_id, expected, "{uri}");
             assert_eq!(seen.error, None, "{uri}");
         }
+    }
+
+    /// The requests that go to something else that the gateway serves get no canister for the
+    /// WAF, whichever one their query or referer name. The handlers get it like before.
+    #[tokio::test]
+    async fn test_resolve_middleware_not_to_canister() {
+        let state =
+            |api_hostname: Option<&str>, custom_domains: bool, mcp_hostname: Option<&str>| {
+                state_with(None, true, true).with_services(
+                    FallbackRouting::new(api_hostname.map(|x| fqdn!(x)), custom_domains),
+                    mcp_hostname.map(ToString::to_string),
+                )
+            };
+
+        for (state, path, to_canister) in [
+            // Health check of the base domain
+            (state(None, false, None), "/health", false),
+            (state(None, false, None), "/health/foo", false),
+            // Custom domains API of the base domain, if it's served
+            (state(None, true, None), "/custom-domains/v1/foo.bar", false),
+            (state(None, false, None), "/custom-domains/v1/foo.bar", true),
+            // Everything on the hostname of our API, and on the one of MCP
+            (state(Some("known.example.com"), false, None), "/foo", false),
+            (state(None, false, Some("known.example.com")), "/foo", false),
+            (state(None, false, Some("Known.EXAMPLE.com")), "/foo", false),
+            // The rest goes to the canister
+            (
+                state(Some("api.example.com"), true, Some("mcp.example.com")),
+                "/foo",
+                true,
+            ),
+            (
+                state(Some("api.example.com"), true, Some("mcp.example.com")),
+                "/",
+                true,
+            ),
+        ] {
+            for req in [
+                request(
+                    "known.example.com",
+                    &format!("{path}?canisterId={CANISTER_OTHER}"),
+                ),
+                with_referer(request("known.example.com", path), CANISTER_OTHER),
+            ] {
+                let seen = run_resolved(state.clone(), req).await;
+
+                assert_eq!(
+                    seen.between,
+                    Some(Between(to_canister.then(|| canister(CANISTER_OTHER)))),
+                    "{path}"
+                );
+                assert_eq!(
+                    seen.handled,
+                    Some(Handled(Some(canister(CANISTER_OTHER)))),
+                    "{path}"
+                );
+            }
+        }
+
+        // On the other domains these paths are the canister's own
+        let mut lookup = lookup(Some(principal!(CANISTER_DOMAIN)), None);
+        lookup.domain.custom = true;
+        let st = ValidateState::new(Arc::new(TestResolver(Some(lookup))), true, true)
+            .with_services(FallbackRouting::new(None, true), None);
+        for path in ["/health", "/custom-domains/v1/foo.bar"] {
+            let seen = run_resolved(st.clone(), request("known.example.com", path)).await;
+            assert_eq!(
+                seen.between,
+                Some(Between(Some(canister(CANISTER_DOMAIN)))),
+                "{path}"
+            );
+        }
+
+        // MCP gets the API calls for its hostname too, so they aren't calls to the canister
+        let api_call = || {
+            api_request(
+                "known.example.com",
+                &format!("/api/v2/canister/{CANISTER_PATH}/query"),
+            )
+        };
+        let seen = run_resolved(state(None, false, Some("known.example.com")), api_call()).await;
+        assert_eq!(seen.between, Some(Between(None)));
+
+        // On the hostname of our API they are: the routes come before it
+        let seen = run_resolved(state(Some("known.example.com"), false, None), api_call()).await;
+        assert_eq!(seen.between, Some(Between(Some(canister(CANISTER_PATH)))));
     }
 
     /// The IC API calls go to the canister in their path. That's what the WAF sees, whatever
