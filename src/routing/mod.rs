@@ -4,7 +4,7 @@ pub mod ic;
 pub mod middleware;
 pub mod proxy;
 
-use std::{ops::Deref, str::FromStr, sync::Arc, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Error, anyhow};
 use axum::{
@@ -16,7 +16,6 @@ use axum::{
 };
 use axum_extra::{either::Either, middleware::option_layer};
 use bytes::Bytes;
-use candid::Principal;
 use fqdn::FQDN;
 use http::{HeaderValue, StatusCode, method::Method};
 use http_body_util::Full;
@@ -82,22 +81,8 @@ use {
 
 pub const CONTENT_TYPE_JSON: HeaderValue = hval!("application/json");
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd, Ord, Hash)]
-pub struct CanisterId(pub Principal);
-
-impl From<CanisterId> for Principal {
-    fn from(value: CanisterId) -> Self {
-        value.0
-    }
-}
-
-impl Deref for CanisterId {
-    type Target = Principal;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+/// Canister that the request is routed to, from the request & response extensions
+pub use ic_bn_lib::ic::CanisterId;
 
 #[derive(Debug, Default, Clone, Copy, Display, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[strum(serialize_all = "snake_case")]
@@ -571,6 +556,11 @@ pub async fn setup_router(
             preprocess::middleware,
         ))
         .layer(metrics_mw)
+        // Before the WAF, so that its rules can match on the canister
+        .layer(from_fn_with_state(
+            validate_state.clone(),
+            validate::resolve_middleware,
+        ))
         .layer(option_layer(waf_layer))
         .layer(load_shedder_system_mw)
         .layer(concurrency_limit_mw)
@@ -1394,6 +1384,226 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// The WAF rules on the canister apply to the requests that are routed to it: over HTTP,
+    /// however the canister was resolved, and to the IC API calls for it
+    #[tokio::test]
+    async fn test_router_waf_canister_ids() {
+        use http::header::REFERER;
+        use ic_bn_lib::http::middleware::waf::{Ruleset, WafCli};
+
+        use crate::test::{TestClient, setup_test_router_with_waf};
+
+        const BLOCKED: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
+        const PASSED: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+        const OTHER: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
+        const BLOCK: StatusCode = StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS;
+        const EVIL: StatusCode = StatusCode::IM_A_TEAPOT;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let waf = WafLayer::new_from_cli(
+            &WafCli {
+                waf_enable: true,
+                waf_api: true,
+                waf_url: None,
+                waf_file: None,
+                waf_interval: Duration::from_secs(10),
+                waf_fail_open: None,
+            },
+            None,
+        )
+        .unwrap();
+        let ruleset: Ruleset = serde_json::from_value(serde_json::json!({
+            "requests": [
+                {"action": "block:451", "match": {"canister_ids": [BLOCKED]}},
+                {"action": "pass", "match": {"canister_ids": [PASSED]}},
+                {"action": "block:418", "match": {"headers": [{"name": "x-evil", "regex": "^1$"}]}},
+            ]
+        }))
+        .unwrap();
+        assert!(waf.set_ruleset(ruleset));
+
+        let mut tasks = TaskManager::new();
+        let (mut router, _) = setup_test_router_with_waf(
+            &mut tasks,
+            Arc::new(TestClient(512)),
+            &[
+                "--domain-canister-id-from-query-params",
+                "--domain-canister-id-from-referer",
+            ],
+            Some(waf),
+        )
+        .await;
+
+        let request = |method: Method, host: &str, path: &str, referer: Option<&str>| {
+            let mut req = plain_request(method, host, path);
+            // Caught by the last rule, unless an earlier one applies
+            req.headers_mut()
+                .insert("x-evil", HeaderValue::from_static("1"));
+            if let Some(v) = referer {
+                req.headers_mut().insert(
+                    REFERER,
+                    HeaderValue::from_str(&format!("https://{v}.ic0.app/")).unwrap(),
+                );
+            }
+            req
+        };
+        let host = |canister_id: &str| format!("{canister_id}.ic0.app");
+        let api = |canister_id: &str| format!("/api/v2/canister/{canister_id}/query");
+
+        // Over HTTP, by the canister that the request resolves to
+        for (host, path, referer, expected) in [
+            (host(BLOCKED), "/".to_string(), None, Some(BLOCK)),
+            (host(BLOCKED), "/foo?bar".to_string(), None, Some(BLOCK)),
+            (
+                format!("{BLOCKED}.raw.ic0.app"),
+                "/".to_string(),
+                None,
+                Some(BLOCK),
+            ),
+            (
+                "ic0.app".to_string(),
+                format!("/?canisterId={BLOCKED}"),
+                None,
+                Some(BLOCK),
+            ),
+            (
+                "ic0.app".to_string(),
+                "/foo.js".to_string(),
+                Some(BLOCKED),
+                Some(BLOCK),
+            ),
+            // The domain wins over the query & the referer
+            (
+                host(OTHER),
+                format!("/?canisterId={BLOCKED}"),
+                Some(BLOCKED),
+                Some(EVIL),
+            ),
+            (
+                host(BLOCKED),
+                format!("/?canisterId={PASSED}"),
+                Some(PASSED),
+                Some(BLOCK),
+            ),
+            // Exempted from the later rules
+            (host(PASSED), "/".to_string(), None, None),
+            (
+                "ic0.app".to_string(),
+                "/foo.js".to_string(),
+                Some(PASSED),
+                None,
+            ),
+            // No rule for the canister, or no canister
+            (host(OTHER), "/".to_string(), None, Some(EVIL)),
+            (
+                "ic0.app".to_string(),
+                "/foo.js".to_string(),
+                None,
+                Some(EVIL),
+            ),
+        ] {
+            let resp = router
+                .call(request(Method::GET, &host, &path, referer))
+                .await
+                .unwrap();
+            match expected {
+                Some(v) => assert_eq!(resp.status(), v, "{host}{path} {referer:?}"),
+                None => {
+                    assert!(
+                        ![BLOCK, EVIL].contains(&resp.status()),
+                        "{host}{path} {referer:?}: {}",
+                        resp.status()
+                    );
+                }
+            }
+        }
+
+        // IC API calls, by the canister in the path: whatever the domain or the referer name
+        for (host, path, referer, expected) in [
+            ("ic0.app".to_string(), api(BLOCKED), None, Some(BLOCK)),
+            (
+                "ic0.app".to_string(),
+                format!("/api/v3/canister/{BLOCKED}/call"),
+                None,
+                Some(BLOCK),
+            ),
+            (
+                "ic0.app".to_string(),
+                format!("/api/v4/canister/{BLOCKED}/call"),
+                None,
+                Some(BLOCK),
+            ),
+            (
+                "ic0.app".to_string(),
+                format!("/api/v2/canister/{BLOCKED}/read_state"),
+                None,
+                Some(BLOCK),
+            ),
+            // However it's spelled
+            (
+                "ic0.app".to_string(),
+                api(&BLOCKED.to_ascii_uppercase()),
+                None,
+                Some(BLOCK),
+            ),
+            (
+                "ic0.app".to_string(),
+                api("%72yjl3-tyaaa-aaaaa-aaaba-cai"),
+                None,
+                Some(BLOCK),
+            ),
+            // The exempted canister doesn't exempt the calls to the other ones
+            (host(PASSED), api(BLOCKED), Some(PASSED), Some(BLOCK)),
+            (host(PASSED), api(OTHER), Some(PASSED), Some(EVIL)),
+            ("ic0.app".to_string(), api(OTHER), Some(PASSED), Some(EVIL)),
+            (
+                "ic0.app".to_string(),
+                format!("{}?canisterId={PASSED}", api(OTHER)),
+                None,
+                Some(EVIL),
+            ),
+            // ...nor the calls that aren't to a canister
+            (
+                host(PASSED),
+                format!("/api/v2/subnet/{PASSED}/read_state"),
+                Some(PASSED),
+                Some(EVIL),
+            ),
+            (
+                host(PASSED),
+                format!("/api/v3/subnet/{PASSED}/query"),
+                Some(PASSED),
+                Some(EVIL),
+            ),
+            (
+                host(PASSED),
+                "/api/v2/canister/not-a-principal/query".to_string(),
+                Some(PASSED),
+                Some(EVIL),
+            ),
+            // And the calls to it are exempted, while the blocked one doesn't block the others
+            ("ic0.app".to_string(), api(PASSED), None, None),
+            (host(BLOCKED), api(PASSED), Some(BLOCKED), None),
+            (host(BLOCKED), api(OTHER), Some(BLOCKED), Some(EVIL)),
+        ] {
+            let resp = router
+                .call(request(Method::POST, &host, &path, referer))
+                .await
+                .unwrap();
+            match expected {
+                Some(v) => assert_eq!(resp.status(), v, "{host}{path} {referer:?}"),
+                None => {
+                    assert!(
+                        ![BLOCK, EVIL].contains(&resp.status()),
+                        "{host}{path} {referer:?}: {}",
+                        resp.status()
+                    );
+                }
+            }
+        }
     }
 
     /// `/health` on the base domain must work without a token - agent-rs uses it

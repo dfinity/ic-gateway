@@ -2,9 +2,9 @@ use std::{str::FromStr, sync::Arc};
 
 use anyhow::Error;
 use axum::{
-    extract::{Request, State},
+    extract::{FromRequestParts, RawPathParams, Request, State},
     middleware::Next,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use candid::Principal;
 use derive_new::new;
@@ -13,12 +13,15 @@ use http::{
     HeaderMap, Uri,
     header::{HOST, REFERER},
 };
-use ic_bn_lib::http::{extract_authority, headers::X_FORWARDED_HOST};
+use ic_bn_lib::{
+    RequestType as RequestTypeApi,
+    http::{extract_authority, headers::X_FORWARDED_HOST},
+};
 use url::{Url, form_urlencoded};
 
 use crate::routing::{
     CanisterId, ErrorCause, RequestCtx, RequestType,
-    domain::ResolvesDomain,
+    domain::{DomainLookup, ResolvesDomain},
     error_cause::{CanisterError, ClientError, ERROR_CONTEXT},
 };
 
@@ -58,35 +61,49 @@ pub struct ValidateState {
     pub canister_id_from_referer: bool,
 }
 
-pub async fn middleware(
-    State(state): State<ValidateState>,
-    mut request: Request,
-    next: Next,
-) -> Result<impl IntoResponse, ErrorCause> {
+/// What the request's authority resolves to
+#[derive(Debug, Clone)]
+struct Resolution {
+    /// `None` if the request doesn't have a valid one
+    authority: Option<FQDN>,
+    /// The domain of the authority, with the canister if there's one, or why there's none
+    lookup: Result<DomainLookup, ErrorCause>,
+}
+
+/// Resolves the request's authority to a domain, and to a canister if it has one.
+/// Doesn't change the request or the error context: it runs for `resolve_middleware` before
+/// it's known whether the request gets to `middleware` at all.
+fn resolve(state: &ValidateState, request: &Request) -> Resolution {
     // Try to extract the authority
-    let Some(authority) = extract_authority(&request).and_then(|x| FQDN::from_str(x).ok()) else {
-        return Err(ErrorCause::Client(ClientError::NoAuthority));
+    let Some(authority) = extract_authority(request).and_then(|x| FQDN::from_str(x).ok()) else {
+        return Resolution {
+            authority: None,
+            lookup: Err(ErrorCause::Client(ClientError::NoAuthority)),
+        };
     };
 
-    // Inject authority into error context
-    let _ = ERROR_CONTEXT.try_with(|x| {
-        let mut ctx = x.borrow_mut();
-        ctx.authority = Some(authority.clone());
-    });
+    let lookup = resolve_domain(state, &authority, request);
 
+    Resolution {
+        authority: Some(authority),
+        lookup,
+    }
+}
+
+fn resolve_domain(
+    state: &ValidateState,
+    authority: &FQDN,
+    request: &Request,
+) -> Result<DomainLookup, ErrorCause> {
     // Resolve the domain
     let mut lookup = state
         .resolver
-        .resolve(&authority)
+        .resolve(authority)
         .ok_or_else(|| ErrorCause::Client(ClientError::UnknownDomain(authority.clone())))?;
-
-    if let Some(v) = lookup.flags {
-        request.extensions_mut().insert(v);
-    }
 
     // If configured - try to resolve canister id from query params
     if state.canister_id_from_query_params && lookup.canister_id.is_none() {
-        lookup.canister_id = canister_id_from_query_params(&request)
+        lookup.canister_id = canister_id_from_query_params(request)
             .map_err(|e| ErrorCause::Canister(CanisterError::IdIncorrect(e.to_string())))?;
     }
 
@@ -100,6 +117,104 @@ pub async fn middleware(
                 canister_id_from_referer_host(&url)
                     .or_else(|| canister_id_from_referer_query_params(&url))
             });
+    }
+
+    Ok(lookup)
+}
+
+/// Returns `true` for the IC API calls that are made to a canister, which is in their path
+const fn is_canister_api(v: RequestTypeApi) -> bool {
+    matches!(
+        v,
+        RequestTypeApi::QueryV2
+            | RequestTypeApi::QueryV3
+            | RequestTypeApi::CallV2
+            | RequestTypeApi::CallV3
+            | RequestTypeApi::CallV4
+            | RequestTypeApi::ReadStateV2
+            | RequestTypeApi::ReadStateV3
+    )
+}
+
+/// Resolves the request's domain & canister before the WAF.
+///
+/// So that the WAF rules can match on the canister that the request is routed to: it puts
+/// the `CanisterId` into the request for that, and what it resolved for `middleware`.
+///
+/// It never rejects the request. The WAF, and the layers between it and `middleware`, have
+/// to get the requests that don't resolve too: e.g. the MCP hostname isn't one of our domains.
+/// It's `middleware` that rejects them, and that sets the `CanisterId` for the handlers.
+pub async fn resolve_middleware(
+    State(state): State<ValidateState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let resolution = resolve(&state, &request);
+    let (mut parts, body) = request.into_parts();
+
+    let canister_id = match parts.extensions.get::<RequestType>() {
+        // No route was matched, so it's handled as a request to the canister that the domain,
+        // the query or the referer resolve to
+        None | Some(RequestType::Http) => {
+            resolution.lookup.as_ref().ok().and_then(|x| x.canister_id)
+        }
+
+        // The API call goes to the canister in its path, whichever one the above resolve to:
+        // otherwise e.g. a referer could name a canister that the rules exempt.
+        // Read like the handler does it, see `proxy::api_proxy`.
+        Some(RequestType::Api(v)) if is_canister_api(*v) => {
+            RawPathParams::from_request_parts(&mut parts, &())
+                .await
+                .ok()
+                .and_then(|x| {
+                    x.iter()
+                        .find(|(k, _)| *k == "principal")
+                        .and_then(|(_, v)| Principal::from_text(v).ok())
+                })
+        }
+
+        // The other routes (e.g. the subnet API) don't go to a canister, same as above
+        Some(_) => None,
+    };
+
+    if let Some(v) = canister_id {
+        parts.extensions.insert(CanisterId(v));
+    }
+    parts.extensions.insert(resolution);
+
+    next.run(Request::from_parts(parts, body)).await
+}
+
+pub async fn middleware(
+    State(state): State<ValidateState>,
+    mut request: Request,
+    next: Next,
+) -> Result<impl IntoResponse, ErrorCause> {
+    // Use what `resolve_middleware` resolved, if it ran before us
+    let Resolution { authority, lookup } = request
+        .extensions_mut()
+        .remove::<Resolution>()
+        .unwrap_or_else(|| resolve(&state, &request));
+
+    // The one that the WAF matched on isn't always what the request is handled with
+    // (see `resolve_middleware`), that one is set below
+    request.extensions_mut().remove::<CanisterId>();
+
+    // Inject authority into error context
+    if let Some(v) = &authority {
+        let _ = ERROR_CONTEXT.try_with(|x| {
+            let mut ctx = x.borrow_mut();
+            ctx.authority = Some(v.clone());
+        });
+    }
+
+    // Without an authority there's no lookup either
+    let (Some(authority), lookup) = (authority, lookup?) else {
+        return Err(ErrorCause::Client(ClientError::NoAuthority));
+    };
+
+    if let Some(v) = lookup.flags {
+        request.extensions_mut().insert(v);
     }
 
     // Inject the canister id separately if it was resolved
@@ -762,5 +877,411 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    const CANISTER_DOMAIN: &str = "s6hwe-laaaa-aaaab-qaeba-cai";
+    const CANISTER_PATH: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
+    const CANISTER_OTHER: &str = "rwlgt-iiaaa-aaaaa-aaaaa-cai";
+
+    /// Canister that the layers between `resolve_middleware` and `middleware` saw, like the WAF
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Between(Option<CanisterId>);
+
+    /// Canister that the handler saw
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Handled(Option<CanisterId>);
+
+    /// What came of a request that went through `resolve_middleware` and then `middleware`
+    #[derive(Debug)]
+    struct SeenResolved {
+        /// `None` if the request didn't get there
+        between: Option<Between>,
+        /// `None` if the request didn't get there
+        handled: Option<Handled>,
+        error: Option<ErrorCause>,
+        response_canister_id: Option<CanisterId>,
+    }
+
+    async fn handler(request: Request) -> Response {
+        let mut resp = Response::new(Body::empty());
+        resp.extensions_mut()
+            .insert(Handled(request.extensions().get::<CanisterId>().copied()));
+        resp
+    }
+
+    /// Runs the request through the layers in the order that the gateway has them in, and
+    /// with its API routes, see `setup_router`
+    async fn run_resolved(state: ValidateState, request: Request<Body>) -> SeenResolved {
+        use axum::{
+            middleware::from_fn,
+            routing::{get, post},
+        };
+
+        use crate::routing::middleware::preprocess::{self, PreprocessState};
+
+        let router_api = Router::new()
+            .route("/canister/{principal}/query", post(handler))
+            .route("/canister/{principal}/call", post(handler))
+            .route("/canister/{principal}/read_state", post(handler))
+            .route("/subnet/{principal}/read_state", post(handler))
+            .route("/subnet/{principal}/query", post(handler))
+            .route("/subnet/{principal}/call", post(handler))
+            .route("/status", get(handler));
+
+        let router = Router::new()
+            .nest("/api/v2", router_api.clone())
+            .nest("/api/v3", router_api.clone())
+            .nest("/api/v4", router_api)
+            .fallback(handler)
+            .layer(from_fn_with_state(state.clone(), middleware))
+            .layer(from_fn(|request: Request, next: Next| async move {
+                let seen = Between(request.extensions().get::<CanisterId>().copied());
+                let mut resp = next.run(request).await;
+                resp.extensions_mut().insert(seen);
+                resp
+            }))
+            .layer(from_fn_with_state(state, resolve_middleware))
+            // Sets the request type that tells the API calls from the rest
+            .layer(from_fn_with_state(
+                Arc::new(PreprocessState::new(None, false)),
+                preprocess::middleware,
+            ));
+
+        let mut response = router.oneshot(request).await.unwrap();
+
+        SeenResolved {
+            between: response.extensions_mut().remove::<Between>(),
+            handled: response.extensions_mut().remove::<Handled>(),
+            error: response.extensions_mut().remove::<ErrorCause>(),
+            response_canister_id: response.extensions_mut().remove::<CanisterId>(),
+        }
+    }
+
+    fn api_request(host: &str, path_and_query: &str) -> Request<Body> {
+        let mut req = request(host, path_and_query);
+        *req.method_mut() = http::Method::POST;
+        req
+    }
+
+    fn with_referer(mut request: Request<Body>, canister_id: &str) -> Request<Body> {
+        request.headers_mut().insert(
+            REFERER,
+            HeaderValue::from_str(&format!("http://{canister_id}.example.com/")).unwrap(),
+        );
+        request
+    }
+
+    fn state_with(
+        canister_id: Option<&str>,
+        from_query_params: bool,
+        from_referer: bool,
+    ) -> ValidateState {
+        ValidateState::new(
+            Arc::new(TestResolver(Some(lookup(
+                canister_id.map(|x| principal!(x)),
+                None,
+            )))),
+            from_query_params,
+            from_referer,
+        )
+    }
+
+    fn canister(v: &str) -> CanisterId {
+        CanisterId(principal!(v))
+    }
+
+    /// The requests that aren't IC API calls go to the canister that the domain, the query or
+    /// the referer resolve to. That's what the WAF sees, and it's the same as the handler sees.
+    #[tokio::test]
+    async fn test_resolve_middleware_http() {
+        let query = format!("/?canisterId={CANISTER_OTHER}");
+
+        for (state, req, expected) in [
+            // From the domain
+            (
+                state_with(Some(CANISTER_DOMAIN), false, false),
+                request("known.example.com", "/index.html"),
+                Some(canister(CANISTER_DOMAIN)),
+            ),
+            // ...which wins over the query & the referer
+            (
+                state_with(Some(CANISTER_DOMAIN), true, true),
+                with_referer(request("known.example.com", &query), CANISTER_PATH),
+                Some(canister(CANISTER_DOMAIN)),
+            ),
+            // From the query, then from the referer
+            (
+                state_with(None, true, true),
+                with_referer(request("known.example.com", &query), CANISTER_PATH),
+                Some(canister(CANISTER_OTHER)),
+            ),
+            (
+                state_with(None, true, true),
+                with_referer(request("known.example.com", "/"), CANISTER_PATH),
+                Some(canister(CANISTER_PATH)),
+            ),
+            // Not if they're disabled
+            (
+                state_with(None, false, false),
+                with_referer(request("known.example.com", &query), CANISTER_PATH),
+                None,
+            ),
+            // No canister at all
+            (
+                state_with(None, true, true),
+                request("known.example.com", "/"),
+                None,
+            ),
+            // A path that only looks like an API call isn't one
+            (
+                state_with(Some(CANISTER_DOMAIN), false, false),
+                request(
+                    "known.example.com",
+                    &format!("/foo/api/v2/canister/{CANISTER_PATH}/query"),
+                ),
+                Some(canister(CANISTER_DOMAIN)),
+            ),
+        ] {
+            let uri = req.uri().clone();
+            let seen = run_resolved(state, req).await;
+
+            assert_eq!(seen.between, Some(Between(expected)), "{uri}");
+            assert_eq!(seen.handled, Some(Handled(expected)), "{uri}");
+            assert_eq!(seen.response_canister_id, expected, "{uri}");
+            assert_eq!(seen.error, None, "{uri}");
+        }
+    }
+
+    /// The IC API calls go to the canister in their path. That's what the WAF sees, whatever
+    /// the domain, the query or the referer resolve to, while the handler still gets the latter.
+    #[tokio::test]
+    async fn test_resolve_middleware_api() {
+        let paths = [
+            format!("/api/v2/canister/{CANISTER_PATH}/query"),
+            format!("/api/v2/canister/{CANISTER_PATH}/call"),
+            format!("/api/v2/canister/{CANISTER_PATH}/read_state"),
+            format!("/api/v3/canister/{CANISTER_PATH}/query"),
+            format!("/api/v3/canister/{CANISTER_PATH}/call"),
+            format!("/api/v3/canister/{CANISTER_PATH}/read_state"),
+            format!("/api/v4/canister/{CANISTER_PATH}/call"),
+            // However the canister is spelled
+            format!(
+                "/api/v2/canister/{}/query",
+                CANISTER_PATH.to_ascii_uppercase()
+            ),
+            "/api/v2/canister/%72yjl3-tyaaa-aaaaa-aaaba-cai/query".to_string(),
+            "/api/v2/canister/ryjl3%2Dtyaaa%2daaaaa-aaaba-cai/query".to_string(),
+        ];
+
+        for path in &paths {
+            for (state, handled) in [
+                // The handler gets the canister of the domain
+                (
+                    state_with(Some(CANISTER_DOMAIN), true, true),
+                    Some(canister(CANISTER_DOMAIN)),
+                ),
+                // ...or of the query
+                (state_with(None, true, true), Some(canister(CANISTER_OTHER))),
+                // ...or of the referer
+                (
+                    state_with(None, false, true),
+                    Some(canister(CANISTER_DOMAIN)),
+                ),
+                // ...or none
+                (state_with(None, false, false), None),
+            ] {
+                let req = with_referer(
+                    api_request(
+                        "known.example.com",
+                        &format!("{path}?canisterId={CANISTER_OTHER}"),
+                    ),
+                    CANISTER_DOMAIN,
+                );
+                let seen = run_resolved(state, req).await;
+
+                assert_eq!(
+                    seen.between,
+                    Some(Between(Some(canister(CANISTER_PATH)))),
+                    "{path}"
+                );
+                assert_eq!(seen.handled, Some(Handled(handled)), "{path}");
+                assert_eq!(seen.response_canister_id, handled, "{path}");
+                assert_eq!(seen.error, None, "{path}");
+            }
+        }
+
+        // No canister if the path doesn't have a valid one, and if the call isn't to a canister.
+        // And not the one that the domain or the referer resolve to instead.
+        for path in [
+            "/api/v2/canister/not-a-principal/query".to_string(),
+            "/api/v2/canister/ryjl3-tyaaa-aaaaa-aaaba-caa/query".to_string(),
+            "/api/v2/canister/%ff/query".to_string(),
+            format!("/api/v2/subnet/{CANISTER_PATH}/read_state"),
+            format!("/api/v3/subnet/{CANISTER_PATH}/read_state"),
+            format!("/api/v3/subnet/{CANISTER_PATH}/query"),
+            format!("/api/v4/subnet/{CANISTER_PATH}/call"),
+        ] {
+            for state in [
+                state_with(Some(CANISTER_DOMAIN), true, true),
+                state_with(None, true, true),
+            ] {
+                let req = with_referer(api_request("known.example.com", &path), CANISTER_DOMAIN);
+                let seen = run_resolved(state, req).await;
+
+                assert_eq!(seen.between, Some(Between(None)), "{path}");
+                // Unless the path can't be read at all, the handler still gets the other one
+                if path != "/api/v2/canister/%ff/query" {
+                    assert_eq!(
+                        seen.handled,
+                        Some(Handled(Some(canister(CANISTER_DOMAIN)))),
+                        "{path}"
+                    );
+                }
+            }
+        }
+
+        let req = with_referer(
+            request("known.example.com", "/api/v2/status"),
+            CANISTER_DOMAIN,
+        );
+        let seen = run_resolved(state_with(None, true, true), req).await;
+        assert_eq!(seen.between, Some(Between(None)));
+        assert_eq!(seen.handled, Some(Handled(Some(canister(CANISTER_DOMAIN)))));
+    }
+
+    /// `resolve_middleware` passes on the requests that don't resolve, and `middleware` rejects
+    /// them like it does on its own
+    #[tokio::test]
+    async fn test_resolve_middleware_does_not_reject() {
+        let no_authority = || Request::builder().uri("/foo").body(Body::empty()).unwrap();
+        let st = state_with(None, true, true);
+
+        // On its own everything gets through, without a canister
+        for req in [
+            no_authority(),
+            request("unknown.example.com", "/"),
+            request("known.example.com", "/?canisterId=nope"),
+        ] {
+            let uri = req.uri().clone();
+            let router = Router::new()
+                .fallback(handler)
+                .layer(from_fn_with_state(st.clone(), resolve_middleware));
+
+            let mut resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                resp.extensions_mut().remove::<Handled>(),
+                Some(Handled(None)),
+                "{uri}"
+            );
+        }
+
+        // Then it's rejected, with the same error as without `resolve_middleware`
+        for (req, expected) in [
+            (
+                no_authority as fn() -> Request<Body>,
+                ErrorCause::Client(ClientError::NoAuthority),
+            ),
+            (
+                || request("unknown.example.com", "/"),
+                ErrorCause::Client(ClientError::UnknownDomain(fqdn!("unknown.example.com"))),
+            ),
+        ] {
+            let seen = run_resolved(st.clone(), req()).await;
+            assert_eq!(seen.between, Some(Between(None)));
+            assert_eq!(seen.handled, None);
+            assert_eq!(seen.response_canister_id, None);
+            assert_eq!(seen.error.as_ref(), Some(&expected));
+
+            assert_eq!(run(st.clone(), req()).await.unwrap_err(), expected);
+        }
+
+        let seen = run_resolved(
+            st.clone(),
+            request("known.example.com", "/?canisterId=nope"),
+        )
+        .await;
+        assert_eq!(seen.between, Some(Between(None)));
+        assert_eq!(seen.handled, None);
+        assert!(
+            matches!(
+                seen.error,
+                Some(ErrorCause::Canister(CanisterError::IdIncorrect(_)))
+            ),
+            "unexpected error: {:?}",
+            seen.error
+        );
+    }
+
+    /// `middleware` uses what `resolve_middleware` resolved, and fills in the error context
+    /// from it like it does on its own
+    #[tokio::test]
+    async fn test_resolve_middleware_resolves_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingResolver(TestResolver, AtomicUsize);
+
+        impl ResolvesDomain for CountingResolver {
+            fn resolve(&self, host: &Fqdn) -> Option<DomainLookup> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.resolve(host)
+            }
+        }
+
+        let flags = DomainFlags::new([FLAG_PRERENDER]);
+        let resolver = Arc::new(CountingResolver(
+            TestResolver(Some(lookup(Some(principal!(CANISTER_DOMAIN)), Some(flags)))),
+            AtomicUsize::new(0),
+        ));
+        let st = ValidateState::new(resolver.clone(), false, false);
+
+        for (host, authority, canister_id, resolved) in [
+            (
+                "known.example.com",
+                fqdn!("known.example.com"),
+                Some(principal!(CANISTER_DOMAIN)),
+                true,
+            ),
+            // The authority is there for the error pages when the domain isn't known too
+            (
+                "unknown.example.com",
+                fqdn!("unknown.example.com"),
+                None,
+                false,
+            ),
+        ] {
+            resolver.1.store(0, Ordering::SeqCst);
+
+            let (ctx, seen_flags) = ERROR_CONTEXT
+                .scope(std::cell::RefCell::default(), async {
+                    let router = Router::new()
+                        .fallback(|request: Request| async move {
+                            let mut resp = Response::new(Body::empty());
+                            if let Some(v) = request.extensions().get::<DomainFlags>().copied() {
+                                resp.extensions_mut().insert(("seen_flags", v));
+                            }
+                            // Not left in the request for the handlers
+                            assert!(request.extensions().get::<Resolution>().is_none());
+                            resp
+                        })
+                        .layer(from_fn_with_state(st.clone(), middleware))
+                        .layer(from_fn_with_state(st.clone(), resolve_middleware));
+
+                    let mut resp = router.oneshot(request(host, "/")).await.unwrap();
+                    let seen_flags = resp
+                        .extensions_mut()
+                        .remove::<(&str, DomainFlags)>()
+                        .map(|x| x.1);
+
+                    (ERROR_CONTEXT.with(|x| x.borrow().clone()), seen_flags)
+                })
+                .await;
+
+            assert_eq!(resolver.1.load(Ordering::SeqCst), 1, "{host}");
+            assert_eq!(ctx.authority, Some(authority), "{host}");
+            assert_eq!(ctx.canister_id, canister_id, "{host}");
+            assert_eq!(seen_flags, resolved.then_some(flags), "{host}");
+        }
     }
 }
