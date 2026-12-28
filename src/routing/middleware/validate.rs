@@ -2,7 +2,8 @@ use std::{str::FromStr, sync::Arc};
 
 use anyhow::Error;
 use axum::{
-    extract::{FromRequestParts, RawPathParams, Request, State},
+    RequestExt,
+    extract::{RawPathParams, Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -173,10 +174,14 @@ const fn is_canister_api(v: RequestTypeApi) -> bool {
     )
 }
 
-/// Resolves the request's domain & canister before the WAF.
+/// Finds the canister that the request goes to before the WAF.
 ///
 /// So that the WAF rules can match on the canister that the request is routed to: it puts
-/// the `CanisterId` into the request for that, and what it resolved for `middleware`.
+/// the `CanisterId` into the request for that.
+///
+/// Only the requests that match no route need their domain resolved for it. That's done
+/// here for them, and `middleware` gets the result, so that it's done once. For the rest
+/// it's left to `middleware`: what the WAF or the load shedder reject then costs no lookup.
 ///
 /// It never rejects the request. The WAF, and the layers between it and `middleware`, have
 /// to get the requests that don't resolve too: e.g. the MCP hostname isn't one of our domains.
@@ -186,7 +191,7 @@ const fn is_canister_api(v: RequestTypeApi) -> bool {
 /// exempts a canister would otherwise exempt e.g. a health check that names it in the referer.
 pub async fn resolve_middleware(
     State(state): State<ValidateState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     // MCP gets the requests for its hostname whichever route they match, see `mcp::middleware`
@@ -195,16 +200,19 @@ pub async fn resolve_middleware(
         .as_deref()
         .is_some_and(|x| is_for_hostname(&request, x));
 
-    let resolution = resolve(&state, &request);
-    let (mut parts, body) = request.into_parts();
-
-    let canister_id = match parts.extensions.get::<RequestType>() {
+    let canister_id = match request.extensions().get::<RequestType>().copied() {
+        // Not to a canister, and they don't get to `middleware` either
         _ if is_mcp => None,
 
         // No route was matched. If it's handled as a request to a canister, then it's the one
         // that the domain, the query or the referer resolve to.
         None | Some(RequestType::Http) => {
-            resolution.fallback_canister_id(&state.fallback, parts.uri.path())
+            let resolution = resolve(&state, &request);
+            let canister_id =
+                resolution.fallback_canister_id(&state.fallback, request.uri().path());
+            request.extensions_mut().insert(resolution);
+
+            canister_id
         }
 
         // The API call is routed by the effective canister ID in its path, whichever canister
@@ -216,27 +224,25 @@ pub async fn resolve_middleware(
         // goes by the ID of some canister of the subnet. Telling these apart takes the body,
         // which isn't read before the WAF. So a rule for a canister applies to all that's
         // sent by its ID, the same as a rule on this path does.
-        Some(RequestType::Api(v)) if is_canister_api(*v) => {
-            RawPathParams::from_request_parts(&mut parts, &())
-                .await
-                .ok()
-                .and_then(|x| {
-                    x.iter()
-                        .find(|(k, _)| *k == "principal")
-                        .and_then(|(_, v)| Principal::from_text(v).ok())
-                })
-        }
+        Some(RequestType::Api(v)) if is_canister_api(v) => request
+            .extract_parts::<RawPathParams>()
+            .await
+            .ok()
+            .and_then(|x| {
+                x.iter()
+                    .find(|(k, _)| *k == "principal")
+                    .and_then(|(_, v)| Principal::from_text(v).ok())
+            }),
 
         // The other routes (e.g. the subnet API) don't go to a canister, same as above
         Some(_) => None,
     };
 
     if let Some(v) = canister_id {
-        parts.extensions.insert(CanisterId(v));
+        request.extensions_mut().insert(CanisterId(v));
     }
-    parts.extensions.insert(resolution);
 
-    next.run(Request::from_parts(parts, body)).await
+    next.run(request).await
 }
 
 pub async fn middleware(
@@ -244,7 +250,7 @@ pub async fn middleware(
     mut request: Request,
     next: Next,
 ) -> Result<impl IntoResponse, ErrorCause> {
-    // Use what `resolve_middleware` resolved, if it ran before us
+    // Use what `resolve_middleware` resolved, if it did
     let Resolution { authority, lookup } = request
         .extensions_mut()
         .remove::<Resolution>()
@@ -1373,21 +1379,128 @@ mod test {
         );
     }
 
+    /// Counts the lookups of the domains
+    #[derive(Debug)]
+    struct CountingResolver(TestResolver, std::sync::atomic::AtomicUsize);
+
+    impl ResolvesDomain for CountingResolver {
+        fn resolve(&self, host: &Fqdn) -> Option<DomainLookup> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.resolve(host)
+        }
+    }
+
+    /// Before the WAF the domain is resolved only for the requests that need it there: the
+    /// ones that match no route. The rest costs no lookup if it's rejected before `middleware`,
+    /// and each request that gets there is resolved once.
+    #[tokio::test]
+    async fn test_resolve_middleware_resolves_when_needed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{
+            middleware::from_fn,
+            routing::{get, post},
+        };
+
+        use crate::routing::middleware::preprocess::{self, PreprocessState};
+
+        let router = |st: ValidateState, reject: bool| {
+            let router_api = Router::new()
+                .route("/canister/{principal}/query", post(handler))
+                .route("/subnet/{principal}/read_state", post(handler))
+                .route("/status", get(handler));
+
+            Router::new()
+                .nest("/api/v2", router_api)
+                .fallback(handler)
+                .layer(from_fn_with_state(st.clone(), middleware))
+                // Stands for the WAF or the load shedder
+                .layer(from_fn(move |request: Request, next: Next| async move {
+                    if reject {
+                        return StatusCode::IM_A_TEAPOT.into_response();
+                    }
+                    next.run(request).await
+                }))
+                .layer(from_fn_with_state(st, resolve_middleware))
+                .layer(from_fn_with_state(
+                    Arc::new(PreprocessState::new(None, false)),
+                    preprocess::middleware,
+                ))
+        };
+
+        let get = |host: &str, path: &str| {
+            with_referer(
+                request(host, &format!("{path}?canisterId={CANISTER_OTHER}")),
+                CANISTER_OTHER,
+            )
+        };
+        let post = |host: &str, path: &str| {
+            let mut req = get(host, path);
+            *req.method_mut() = http::Method::POST;
+            req
+        };
+        let api_call = format!("/api/v2/canister/{CANISTER_PATH}/query");
+        let subnet_call = format!("/api/v2/subnet/{CANISTER_PATH}/read_state");
+
+        for (mcp_hostname, request, before_waf) in [
+            // No route is matched: the canister is the one that the request resolves to
+            (None, get("known.example.com", "/"), 1),
+            (None, get("known.example.com", "/foo"), 1),
+            (None, post("known.example.com", "/foo"), 1),
+            (None, get("known.example.com", "/api/v2/nope"), 1),
+            (None, get("unknown.example.com", "/foo"), 1),
+            // The API calls: the canister is in the path, or there's none
+            (None, post("known.example.com", &api_call), 0),
+            (None, post("unknown.example.com", &api_call), 0),
+            (None, post("known.example.com", &subnet_call), 0),
+            (None, get("known.example.com", "/api/v2/status"), 0),
+            // MCP: no canister, whichever route it is
+            (
+                Some("known.example.com"),
+                get("known.example.com", "/foo"),
+                0,
+            ),
+            (
+                Some("known.example.com"),
+                post("known.example.com", &api_call),
+                0,
+            ),
+        ] {
+            let uri = request.uri().clone();
+            let (parts, _) = request.into_parts();
+            let request = || Request::from_parts(parts.clone(), Body::empty());
+
+            for (reject, lookups) in [(true, before_waf), (false, 1)] {
+                let resolver = Arc::new(CountingResolver(
+                    TestResolver(Some(lookup(None, None))),
+                    AtomicUsize::new(0),
+                ));
+                let st = ValidateState::new(resolver.clone(), true, true).with_services(
+                    FallbackRouting::default(),
+                    mcp_hostname.map(ToString::to_string),
+                );
+
+                let resp = router(st, reject).oneshot(request()).await.unwrap();
+
+                assert_eq!(
+                    resp.status() == StatusCode::IM_A_TEAPOT,
+                    reject,
+                    "{uri} {mcp_hostname:?}"
+                );
+                assert_eq!(
+                    resolver.1.load(Ordering::SeqCst),
+                    lookups,
+                    "{uri} {mcp_hostname:?} {reject}"
+                );
+            }
+        }
+    }
+
     /// `middleware` uses what `resolve_middleware` resolved, and fills in the error context
     /// from it like it does on its own
     #[tokio::test]
     async fn test_resolve_middleware_resolves_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[derive(Debug)]
-        struct CountingResolver(TestResolver, AtomicUsize);
-
-        impl ResolvesDomain for CountingResolver {
-            fn resolve(&self, host: &Fqdn) -> Option<DomainLookup> {
-                self.1.fetch_add(1, Ordering::SeqCst);
-                self.0.resolve(host)
-            }
-        }
 
         let flags = DomainFlags::new([FLAG_PRERENDER]);
         let resolver = Arc::new(CountingResolver(
