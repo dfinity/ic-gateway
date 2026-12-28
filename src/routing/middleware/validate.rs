@@ -69,8 +69,8 @@ pub struct ValidateState {
 }
 
 impl ValidateState {
-    /// Sets what the gateway serves besides the canisters, for `resolve_middleware` to tell
-    /// which requests don't go to a canister. Without it all of them do that resolve to one.
+    /// Sets what the gateway serves besides the canisters (its own API, the custom domains
+    /// API, MCP), for `resolve_middleware` to tell which requests don't go to a canister
     pub fn with_services(
         mut self,
         fallback: FallbackRouting,
@@ -1125,6 +1125,15 @@ mod test {
             // Custom domains API of the base domain, if it's served
             (state(None, true, None), "/custom-domains/v1/foo.bar", false),
             (state(None, false, None), "/custom-domains/v1/foo.bar", true),
+            // What's under the IC API prefixes and isn't one of their routes
+            (state(None, false, None), "/api/v2", false),
+            (state(None, false, None), "/api/v2/nope", false),
+            (state(None, false, None), "/api/v3/nope", false),
+            (state(None, false, None), "/api/v4/nope", false),
+            (state(None, false, None), "/api/v2/canister/aaaaa-aa", false),
+            (state(None, false, None), "/api/v2/", true),
+            (state(None, false, None), "/api/v2x", true),
+            (state(None, false, None), "/api/v5/nope", true),
             // Everything on the hostname of our API, and on the one of MCP
             (state(Some("known.example.com"), false, None), "/foo", false),
             (state(None, false, Some("known.example.com")), "/foo", false),
@@ -1173,6 +1182,17 @@ mod test {
             assert_eq!(
                 seen.between,
                 Some(Between(Some(canister(CANISTER_DOMAIN)))),
+                "{path}"
+            );
+        }
+
+        // ...unlike what's under the IC API prefixes: that's never served by a canister
+        for path in ["/api/v2/nope", "/api/v3/nope", "/api/v4/nope"] {
+            let seen = run_resolved(st.clone(), request("known.example.com", path)).await;
+            assert_eq!(seen.between, Some(Between(None)), "{path}");
+            assert_eq!(
+                seen.handled,
+                Some(Handled(Some(canister(CANISTER_DOMAIN)))),
                 "{path}"
             );
         }

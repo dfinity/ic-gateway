@@ -164,9 +164,25 @@ pub fn is_for_hostname<B>(request: &http::Request<B>, hostname: &str) -> bool {
     extract_authority(request).is_some_and(|x| x.eq_ignore_ascii_case(hostname))
 }
 
+/// Prefixes that the IC API routers are nested under, see `setup_router`
+const API_PREFIXES: [&str; 3] = ["/api/v2", "/api/v3", "/api/v4"];
+
+/// Returns `true` if the path is under one of the IC API prefixes.
+///
+/// The prefix with only a slash after it (`/api/v2/`) isn't: the router never took it for
+/// a path of the API, so it's served like any other one.
+fn is_api_path(path: &str) -> bool {
+    API_PREFIXES.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || (rest.len() > 1 && rest.starts_with('/')))
+    })
+}
+
 /// Where a request goes that doesn't match any of the routes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
+    /// Nowhere, it gets a 404: under the IC API prefixes only their routes are served
+    NotFound,
     /// Our own API: everything on its hostname, and the health check on the base domains
     Api,
     /// Custom domains API
@@ -197,6 +213,12 @@ impl FallbackRouting {
         path: &str,
         has_canister: bool,
     ) -> Fallback {
+        // An unknown endpoint under a known IC API version isn't served, whatever the host:
+        // it must not fall through to the HTTP->IC handler
+        if is_api_path(path) {
+            return Fallback::NotFound;
+        }
+
         // Check if API is enabled & the request's host matches API hostname
         if self.api_hostname.as_ref().is_some_and(|x| x == authority) {
             return Fallback::Api;
@@ -433,7 +455,9 @@ pub async fn setup_router(
 
     let api_proxy_handler = post(proxy::api_proxy).layer(cors_post);
 
-    // IC API proxy routers
+    // IC API proxy routers.
+    // They have no fallback of their own: what matches none of their routes gets to the one
+    // of the top-level router, where `FallbackRouting` answers it with a 404.
     let router_api_v2 = Router::new()
         .route("/canister/{principal}/query", api_proxy_handler.clone())
         .route("/canister/{principal}/call", api_proxy_handler.clone())
@@ -443,7 +467,6 @@ pub async fn setup_router(
         )
         .route("/subnet/{principal}/read_state", api_proxy_handler.clone())
         .route("/status", get(proxy::api_proxy).layer(cors_get))
-        .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(state_api.clone());
 
     let router_api_v3 = Router::new()
@@ -455,13 +478,11 @@ pub async fn setup_router(
         )
         .route("/subnet/{principal}/read_state", api_proxy_handler.clone())
         .route("/subnet/{principal}/query", api_proxy_handler.clone())
-        .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(state_api.clone());
 
     let router_api_v4 = Router::new()
         .route("/canister/{principal}/call", api_proxy_handler.clone())
         .route("/subnet/{principal}/call", api_proxy_handler)
-        .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(state_api);
 
     // Caching middleware
@@ -621,6 +642,13 @@ pub async fn setup_router(
     )
     .with_services(fallback_routing.clone(), mcp_hostname);
 
+    // Resolves the canister before the WAF, so that its rules can match on it. Without the WAF
+    // nothing needs it that early: `validate::middleware` then resolves by itself, behind
+    // the load shedder & the concurrency limit, so what they reject isn't resolved at all.
+    let resolve_mw = waf_layer
+        .is_some()
+        .then(|| from_fn_with_state(validate_state.clone(), validate::resolve_middleware));
+
     // Common layers for all routes
     let common_layers = ServiceBuilder::new()
         .layer(from_fn_with_state(
@@ -640,11 +668,7 @@ pub async fn setup_router(
             preprocess::middleware,
         ))
         .layer(metrics_mw)
-        // Before the WAF, so that its rules can match on the canister
-        .layer(from_fn_with_state(
-            validate_state.clone(),
-            validate::resolve_middleware,
-        ))
+        .layer(option_layer(resolve_mw))
         .layer(option_layer(waf_layer))
         .layer(load_shedder_system_mw)
         .layer(concurrency_limit_mw)
@@ -684,6 +708,7 @@ pub async fn setup_router(
                 );
 
                 match (target, custom_domains_router) {
+                    (Fallback::NotFound, _) => Ok(StatusCode::NOT_FOUND.into_response()),
                     (Fallback::Api, _) => router_api.oneshot(request).await,
                     (Fallback::CustomDomains, Some(v)) => v.oneshot(request).await,
                     (Fallback::Dashboard, _) => Ok(Redirect::temporary(
@@ -1540,6 +1565,110 @@ mod test {
             (&all, "raw.ic0.app", &base, "/", true, Fallback::Http),
             (&all, "ic0.app", &base, "/foo", false, Fallback::Http),
             (&all, "foo.bar", &custom, "/", false, Fallback::Http),
+            // Under the IC API prefixes nothing is served but their routes, on any host
+            (&all, "ic0.app", &base, "/api/v2", false, Fallback::NotFound),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v2/x",
+                false,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v3/x",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v4/x",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v4//",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &none,
+                "ic0.app",
+                &base,
+                "/api/v2/x",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "aaaaa-aa.ic0.app",
+                &base,
+                "/api/v2/x",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "foo.bar",
+                &custom,
+                "/api/v3",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "admin.ic0.app",
+                &base,
+                "/api/v2/x",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v2/health",
+                true,
+                Fallback::NotFound,
+            ),
+            (
+                &all,
+                "ic0.app",
+                &base,
+                "/api/v2/custom-domains/v1/x",
+                true,
+                Fallback::NotFound,
+            ),
+            // ...which the prefix with only a slash isn't, nor what just starts like one
+            (&all, "foo.bar", &custom, "/api/v2/", true, Fallback::Http),
+            (&all, "foo.bar", &custom, "/api/v2x", true, Fallback::Http),
+            (&all, "foo.bar", &custom, "/api/v5/x", true, Fallback::Http),
+            (&all, "foo.bar", &custom, "/api", true, Fallback::Http),
+            (&all, "foo.bar", &custom, "/API/v2/x", true, Fallback::Http),
+            (
+                &all,
+                "foo.bar",
+                &custom,
+                "/x/api/v2/x",
+                true,
+                Fallback::Http,
+            ),
+            (
+                &all,
+                "admin.ic0.app",
+                &base,
+                "/api/v2/",
+                true,
+                Fallback::Api,
+            ),
             // The rest is for the HTTP->IC handler
             (&all, "aaaaa-aa.ic0.app", &base, "/", true, Fallback::Http),
             (
@@ -1820,6 +1949,62 @@ mod test {
             }
         }
 
+        // Under the IC API prefixes only their routes are served. The rest is a 404 of ours and
+        // not a request to a canister, whichever one the domain, the query or the referer name.
+        for version in ["v2", "v3", "v4"] {
+            let nope = format!("/api/{version}/nope");
+
+            for method in [Method::GET, Method::POST] {
+                for (host, path, referer) in [
+                    (
+                        "ic0.app".to_string(),
+                        format!("{nope}?canisterId={PASSED}"),
+                        None,
+                    ),
+                    ("ic0.app".to_string(), nope.clone(), Some(PASSED)),
+                    (host(PASSED), nope.clone(), None),
+                    (host(PASSED), format!("/api/{version}"), Some(PASSED)),
+                    (
+                        host(PASSED),
+                        format!("/api/{version}/canister/{PASSED}"),
+                        Some(PASSED),
+                    ),
+                    (
+                        "admin.ic0.app".to_string(),
+                        format!("{nope}?canisterId={PASSED}"),
+                        Some(PASSED),
+                    ),
+                    // Nor is it blocked by the canister
+                    (host(BLOCKED), nope.clone(), Some(BLOCKED)),
+                    (
+                        "ic0.app".to_string(),
+                        format!("{nope}?canisterId={BLOCKED}"),
+                        None,
+                    ),
+                ] {
+                    let resp = router
+                        .call(request(method.clone(), &host, &path, referer))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), EVIL, "{method} {host}{path} {referer:?}");
+                }
+
+                // The prefix with only a slash after it is the canister's own path
+                let path = format!("/api/{version}/");
+                let resp = router
+                    .call(request(method.clone(), &host(BLOCKED), &path, None))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), BLOCK, "{method} {path}");
+
+                let resp = router
+                    .call(request(method.clone(), &host(PASSED), &path, None))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{method} {path}");
+            }
+        }
+
         // Neither is what MCP gets, on a hostname that resolves like the canisters' ones
         #[cfg(feature = "mcp")]
         {
@@ -1986,6 +2171,116 @@ mod test {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Under the IC API prefixes only their endpoints are served, on any of our hosts: the rest
+    /// is a 404 of ours. What's next to the prefixes is served like any other path.
+    #[tokio::test]
+    async fn test_router_api_unknown_paths() {
+        use crate::test::{TestClient, setup_test_router_with_http_client};
+
+        const CANISTER_HOST: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai.ic0.app";
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let mut tasks = TaskManager::new();
+        let (mut router, _) = setup_test_router_with_http_client(
+            &mut tasks,
+            Arc::new(TestClient(512)),
+            &[
+                "--domain-canister-id-from-query-params",
+                "--api-hostname",
+                "admin.ic0.app",
+                "--api-token",
+                "deadbeef",
+            ],
+        )
+        .await;
+
+        let mut call = async |method: &Method, host: &str, path: &str| {
+            let resp = router
+                .call(plain_request(method.clone(), host, path))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            (status, body.len())
+        };
+
+        for version in ["v2", "v3", "v4"] {
+            for method in [Method::GET, Method::POST] {
+                for host in ["ic0.app", CANISTER_HOST, "admin.ic0.app"] {
+                    for rest in [
+                        "",
+                        "?x=1",
+                        "//",
+                        "/nope",
+                        "/nope/",
+                        "/%6eope",
+                        "/nope?canisterId=ryjl3-tyaaa-aaaaa-aaaba-cai",
+                        "/canister/aaaaa-aa",
+                        "/canister/aaaaa-aa/query/x",
+                        "/health",
+                        "/custom-domains/v1/x",
+                    ] {
+                        let path = format!("/api/{version}{rest}");
+                        assert_eq!(
+                            call(&method, host, &path).await,
+                            (StatusCode::NOT_FOUND, 0),
+                            "{method} {host}{path}"
+                        );
+                    }
+                }
+
+                // The prefix with only a slash after it was never a path of the API, nor is
+                // what only starts like the prefix: it's the canister's, if there's one
+                for path in [
+                    format!("/api/{version}/"),
+                    format!("/api/{version}/?x=1"),
+                    format!("/api/{version}x"),
+                    format!("/API/{version}/nope"),
+                ] {
+                    assert_eq!(
+                        call(&method, CANISTER_HOST, &path).await,
+                        (StatusCode::OK, 512),
+                        "{method} {path}"
+                    );
+                    assert_eq!(
+                        call(&method, "ic0.app", &path).await.0,
+                        StatusCode::BAD_REQUEST,
+                        "{method} {path}"
+                    );
+                }
+            }
+        }
+
+        // Same for the versions that there are no routers for
+        for path in ["/api", "/api/", "/api/v1/nope", "/api/v5/nope"] {
+            assert_eq!(
+                call(&Method::GET, CANISTER_HOST, path).await,
+                (StatusCode::OK, 512),
+                "{path}"
+            );
+        }
+
+        // The endpoints themselves are still there
+        assert_eq!(
+            call(&Method::GET, "ic0.app", "/api/v2/status").await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&Method::POST, "ic0.app", "/api/v2/status").await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        // The hosts that we don't serve are rejected first
+        for path in ["/api/v2", "/api/v2/nope", "/api/v2/status"] {
+            assert_eq!(
+                call(&Method::GET, "unknown.example", path).await.0,
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+        }
     }
 
     /// Upstream client that takes a while to answer and records how many requests it had at once
