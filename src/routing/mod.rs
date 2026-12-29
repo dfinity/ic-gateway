@@ -1200,6 +1200,53 @@ mod test {
         }
     }
 
+    /// A request for another port than the default one is served by the canister, also to
+    /// the bots: the renderer would fetch the page from the default port.
+    #[tokio::test]
+    async fn test_prerender_skips_authority_with_port() {
+        const PASSED: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+
+        let mut tasks = TaskManager::new();
+        let (mut router, client) = setup_prerender_router_with_waf(&mut tasks, PASSED).await;
+
+        for host in [
+            format!("{PASSED}.ic0.app:8443"),
+            format!("{PASSED}.ic0.app:80"),
+        ] {
+            let resp = router
+                .call(bot_request(&host, "/page", None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+            assert!(resp.headers().get("x-pre-rendered").is_none(), "{host}");
+            assert_eq!(
+                resp.headers().get("x-ic-canister-id").unwrap(),
+                PASSED,
+                "{host}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(body.len(), 512, "{host}");
+            assert_eq!(client.take_rendered(), Vec::<String>::new(), "{host}");
+        }
+
+        // The page is prerendered from the default port, with or without it in the authority
+        for host in [format!("{PASSED}.ic0.app:443"), format!("{PASSED}.ic0.app")] {
+            let resp = router
+                .call(bot_request(&host, "/page", None))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}");
+            assert_eq!(resp.headers().get("x-pre-rendered").unwrap(), "1", "{host}");
+            assert_eq!(
+                client.take_rendered(),
+                vec![format!(
+                    "http://renderer.test/render?url=https%3A%2F%2F{PASSED}.ic0.app%2Fpage"
+                )],
+                "{host}"
+            );
+        }
+    }
+
     /// A path that the renderer wouldn't request as it is (it gets normalized first) is served
     /// by the canister that the WAF rules were applied for, also to the bots: what the renderer
     /// would request instead isn't always that canister's.

@@ -28,7 +28,10 @@ use url::Url;
 
 use crate::routing::{
     RequestCtx,
-    middleware::{is_bot::IsBot, validate::CanisterFromReferer},
+    middleware::{
+        is_bot::IsBot,
+        validate::{CanisterFromReferer, authority_port},
+    },
 };
 
 const HEADER_SECRET: HeaderName = hname!("x-worker-secret");
@@ -176,6 +179,13 @@ impl PrerenderState {
         // of the gateway for `/page/../health`. The canister, which the WAF rules were
         // applied for, serves such a request itself too.
         if !is_normalized(uri.path()) {
+            return false;
+        }
+
+        // ..and for an authority with a port. The renderer is given the URL without one: the
+        // client doesn't choose the port that the renderer connects to. So it requests the
+        // page from the default port, which isn't where this request was sent to.
+        if authority_port(uri, request.headers()).is_some_and(|x| x != 443) {
             return false;
         }
 
@@ -551,6 +561,40 @@ mod tests {
                     &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
                 ),
                 "{uri}"
+            );
+        }
+
+        // the authority has a port other than the default one, in the URI..
+        for (uri, expected) in [
+            ("http://foo:8443/script.php", false),
+            ("http://foo:80/script.php", false),
+            ("http://foo:443/script.php", true),
+        ] {
+            assert_eq!(
+                state.should_render(
+                    &Uri::from_static(uri),
+                    &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
+                ),
+                expected,
+                "{uri}"
+            );
+        }
+
+        // ..or in the headers
+        for (name, value, expected) in [
+            (http::header::HOST, "foo.caffeine.xyz:8443", false),
+            (http::header::HOST, "foo.caffeine.xyz:443", true),
+            (http::header::HOST, "foo.caffeine.xyz", true),
+            (hname!("x-forwarded-host"), "foo.caffeine.xyz:8443", false),
+            (hname!("x-forwarded-host"), "foo.caffeine.xyz", true),
+        ] {
+            let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+            req.headers_mut()
+                .insert(name.clone(), HeaderValue::from_static(value));
+            assert_eq!(
+                state.should_render(&Uri::from_static("/script.php"), &req),
+                expected,
+                "{name}: {value}"
             );
         }
 
@@ -941,6 +985,53 @@ mod tests {
                     .unwrap()
                 ],
                 "{path}"
+            );
+        }
+    }
+
+    /// A request for another port than the default one isn't pre-rendered: the renderer would
+    /// fetch the page from the default port
+    #[tokio::test]
+    async fn test_prerender_middleware_authority_port() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let request = |uri: &str, host: Option<&'static str>| {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::from_str(uri).unwrap();
+            req.headers_mut()
+                .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+            if let Some(v) = host {
+                req.headers_mut()
+                    .insert(http::header::HOST, HeaderValue::from_static(v));
+            }
+            req
+        };
+
+        for (uri, host) in [
+            ("https://caffeine.xyz:8443/foo", None),
+            ("https://caffeine.xyz:80/foo", None),
+            ("/foo", Some("caffeine.xyz:8443")),
+        ] {
+            let resp = router.clone().oneshot(request(uri, host)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} {host:?}");
+            assert_eq!(body_string(resp).await, "direct", "{uri} {host:?}");
+            assert!(renderer.0.lock().unwrap().is_empty(), "{uri} {host:?}");
+        }
+
+        // The default port is the one that the renderer fetches from
+        for (uri, host) in [
+            ("https://caffeine.xyz:443/foo", None),
+            ("/foo", Some("caffeine.xyz:443")),
+        ] {
+            let resp = router.clone().oneshot(request(uri, host)).await.unwrap();
+            assert_eq!(body_string(resp).await, "pre-rendered", "{uri} {host:?}");
+            assert_eq!(
+                std::mem::take(&mut *renderer.0.lock().unwrap()),
+                vec![Uri::from_static(
+                    "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Fcaffeine.xyz%2Ffoo"
+                )],
+                "{uri} {host:?}"
             );
         }
     }
