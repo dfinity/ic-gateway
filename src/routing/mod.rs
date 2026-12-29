@@ -974,6 +974,91 @@ mod test {
         }
     }
 
+    impl RenderRecordingClient {
+        /// Takes the URIs that the renderer was called with since the last time
+        fn take_rendered(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+                .into_iter()
+                .filter(|x| x.host() == Some("renderer.test"))
+                .map(|x| x.to_string())
+                .collect()
+        }
+    }
+
+    /// Router that prerenders the pages of `ic0.app` & its subdomains for the bots, and takes
+    /// the canister also from the query and the referer. Its WAF passes the requests for the
+    /// canister `passed` and blocks the ones of [`bot_request`] with 418 otherwise.
+    async fn setup_prerender_router_with_waf(
+        tasks: &mut TaskManager,
+        passed: &str,
+    ) -> (Router, Arc<RenderRecordingClient>) {
+        use ic_bn_lib::http::middleware::waf::{Ruleset, WafCli};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let waf = WafLayer::new_from_cli(
+            &WafCli {
+                waf_enable: true,
+                waf_api: true,
+                waf_url: None,
+                waf_file: None,
+                waf_interval: Duration::from_secs(10),
+                waf_fail_open: None,
+            },
+            None,
+        )
+        .unwrap();
+        let ruleset: Ruleset = serde_json::from_value(serde_json::json!({
+            "requests": [
+                {"action": "pass", "match": {"canister_ids": [passed]}},
+                {"action": "block:418", "match": {"headers": [{"name": "x-evil", "regex": "^1$"}]}},
+            ]
+        }))
+        .unwrap();
+        assert!(waf.set_ruleset(ruleset));
+
+        let client = Arc::new(RenderRecordingClient::default());
+        let (router, _) = crate::test::setup_test_router_with_waf(
+            tasks,
+            client.clone(),
+            &[
+                "--domain-canister-id-from-query-params",
+                "--domain-canister-id-from-referer",
+                "--prerender-domains",
+                "ic0.app",
+                "--prerender-url",
+                "http://renderer.test/render",
+                "--prerender-secret",
+                "s3cret",
+            ],
+            Some(waf),
+        )
+        .await;
+
+        (router, client)
+    }
+
+    /// Request of a bot that the last rule of the WAF of [`setup_prerender_router_with_waf`]
+    /// blocks, unless an earlier one applies. The referer is the domain of the given canister.
+    fn bot_request(host: &str, path: &str, referer: Option<&str>) -> Request {
+        use http::header::{REFERER, USER_AGENT};
+
+        let mut req = plain_request(Method::GET, host, path);
+        req.headers_mut().insert(
+            USER_AGENT,
+            HeaderValue::from_static("Googlebot/2.1 (+http://www.google.com/bot.html)"),
+        );
+        req.headers_mut()
+            .insert("x-evil", HeaderValue::from_static("1"));
+        if let Some(v) = referer {
+            req.headers_mut().insert(
+                REFERER,
+                HeaderValue::from_str(&format!("https://{v}.icp0.io/")).unwrap(),
+            );
+        }
+        req
+    }
+
     /// A bot User-Agent must not let a client from a country where a canister is
     /// denylisted get the canister's pages through the prerender path.
     #[tokio::test]
@@ -1042,80 +1127,14 @@ mod test {
     /// WAF rules for the canister apply to what gets to it, not to a render of something else.
     #[tokio::test]
     async fn test_prerender_skips_canister_from_referer() {
-        use http::header::{REFERER, USER_AGENT};
-        use ic_bn_lib::http::middleware::waf::{Ruleset, WafCli};
-
         const PASSED: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
         const OTHER: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
         const EVIL: StatusCode = StatusCode::IM_A_TEAPOT;
 
-        fn request(host: &str, path: &str, referer: Option<&str>) -> Request {
-            let mut req = plain_request(Method::GET, host, path);
-            req.headers_mut().insert(
-                USER_AGENT,
-                HeaderValue::from_static("Googlebot/2.1 (+http://www.google.com/bot.html)"),
-            );
-            // Caught by the last rule, unless an earlier one applies
-            req.headers_mut()
-                .insert("x-evil", HeaderValue::from_static("1"));
-            if let Some(v) = referer {
-                req.headers_mut().insert(
-                    REFERER,
-                    HeaderValue::from_str(&format!("https://{v}.icp0.io/")).unwrap(),
-                );
-            }
-            req
-        }
-
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let waf = WafLayer::new_from_cli(
-            &WafCli {
-                waf_enable: true,
-                waf_api: true,
-                waf_url: None,
-                waf_file: None,
-                waf_interval: Duration::from_secs(10),
-                waf_fail_open: None,
-            },
-            None,
-        )
-        .unwrap();
-        let ruleset: Ruleset = serde_json::from_value(serde_json::json!({
-            "requests": [
-                {"action": "pass", "match": {"canister_ids": [PASSED]}},
-                {"action": "block:418", "match": {"headers": [{"name": "x-evil", "regex": "^1$"}]}},
-            ]
-        }))
-        .unwrap();
-        assert!(waf.set_ruleset(ruleset));
-
-        let client = Arc::new(RenderRecordingClient::default());
         let mut tasks = TaskManager::new();
-        let (mut router, _) = crate::test::setup_test_router_with_waf(
-            &mut tasks,
-            client.clone(),
-            &[
-                "--domain-canister-id-from-query-params",
-                "--domain-canister-id-from-referer",
-                "--prerender-domains",
-                "ic0.app",
-                "--prerender-url",
-                "http://renderer.test/render",
-                "--prerender-secret",
-                "s3cret",
-            ],
-            Some(waf),
-        )
-        .await;
-
-        let rendered = || {
-            let uris = std::mem::take(&mut *client.0.lock().unwrap());
-            uris.into_iter()
-                .filter(|x| x.host() == Some("renderer.test"))
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-        };
+        let (mut router, client) = setup_prerender_router_with_waf(&mut tasks, PASSED).await;
+        let request = bot_request;
+        let rendered = || client.take_rendered();
 
         // The canister is from the referer: the exempted one serves the request itself,
         // on the hosts that are prerendered otherwise
@@ -1175,6 +1194,86 @@ mod test {
             );
             assert_eq!(
                 rendered(),
+                vec![format!("http://renderer.test/render?url={url}")],
+                "{host}{path}"
+            );
+        }
+    }
+
+    /// A path that the renderer wouldn't request as it is (it gets normalized first) is served
+    /// by the canister that the WAF rules were applied for, also to the bots: what the renderer
+    /// would request instead isn't always that canister's.
+    #[tokio::test]
+    async fn test_prerender_skips_not_normalized_paths() {
+        const PASSED: &str = "qoctq-giaaa-aaaaa-aaaea-cai";
+        const EVIL: StatusCode = StatusCode::IM_A_TEAPOT;
+
+        let mut tasks = TaskManager::new();
+        let (mut router, client) = setup_prerender_router_with_waf(&mut tasks, PASSED).await;
+
+        let on_base_domain =
+            |path: &str| ("ic0.app".to_string(), format!("{path}?canisterId={PASSED}"));
+        let on_canister_domain = |path: &str| (format!("{PASSED}.ic0.app"), path.to_string());
+
+        // What the paths below normalize to isn't served by the canister, so the WAF doesn't
+        // pass it
+        for (host, path) in [
+            on_base_domain("/health"),
+            on_canister_domain("/api/v2/status"),
+        ] {
+            let resp = router.call(bot_request(&host, &path, None)).await.unwrap();
+            assert_eq!(resp.status(), EVIL, "{host}{path}");
+        }
+
+        // The paths themselves are for the canister: it gets them, and the renderer doesn't
+        for (host, path) in [
+            on_base_domain("/page/../health"),
+            on_base_domain("/page/%2e%2e/health"),
+            on_base_domain("/page/.%2E/health"),
+            on_base_domain("/./health"),
+            on_base_domain("/page\\..\\health"),
+            on_base_domain("/he%61lth"),
+            on_canister_domain("/page/../api/v2/status"),
+            on_canister_domain("/%2e/api/v2/status"),
+            on_canister_domain("/page\\..\\api\\v2\\status"),
+            on_canister_domain("/%61pi/v2/status"),
+        ] {
+            let resp = router.call(bot_request(&host, &path, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}{path}");
+            assert!(
+                resp.headers().get("x-pre-rendered").is_none(),
+                "{host}{path}"
+            );
+            assert_eq!(
+                resp.headers().get("x-ic-canister-id").unwrap(),
+                PASSED,
+                "{host}{path}"
+            );
+            let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(body.len(), 512, "{host}{path}");
+            assert_eq!(client.take_rendered(), Vec::<String>::new(), "{host}{path}");
+        }
+
+        // A normalized path is prerendered there
+        for ((host, path), url) in [
+            (
+                on_base_domain("/page/health"),
+                format!("https%3A%2F%2Fic0.app%2Fpage%2Fhealth%3FcanisterId%3D{PASSED}"),
+            ),
+            (
+                on_canister_domain("/page/api/v2/status"),
+                format!("https%3A%2F%2F{PASSED}.ic0.app%2Fpage%2Fapi%2Fv2%2Fstatus"),
+            ),
+        ] {
+            let resp = router.call(bot_request(&host, &path, None)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{host}{path}");
+            assert_eq!(
+                resp.headers().get("x-pre-rendered").unwrap(),
+                "1",
+                "{host}{path}"
+            );
+            assert_eq!(
+                client.take_rendered(),
                 vec![format!("http://renderer.test/render?url={url}")],
                 "{host}{path}"
             );

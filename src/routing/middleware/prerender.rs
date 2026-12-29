@@ -94,6 +94,36 @@ fn is_static_asset(path: &str) -> bool {
     STATIC_ASSET_EXTENSIONS.iter().any(|x| path.ends_with(*x))
 }
 
+/// Whether the character never needs to be percent-encoded in a URL (RFC 3986, 2.3)
+const fn is_unreserved(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Whether URL normalization leaves the path as it is, so that whoever is given the URL
+/// requests the very same path.
+///
+/// Normalization removes the dot segments and decodes the percent-encoded characters that
+/// never need encoding (RFC 3986, 6.2.2), and a browser also reads a backslash as a slash.
+/// So `/page/../health`, `/page/%2e%2e/health`, `/page\..\health` and `/he%61lth` can all be
+/// requested as `/health`.
+fn is_normalized(path: &str) -> bool {
+    if path.contains('\\') || path.split('/').any(|x| matches!(x, "." | "..")) {
+        return false;
+    }
+
+    !path.as_bytes().windows(3).any(|x| {
+        let decoded = match x {
+            [b'%', hi, lo] => (*hi as char)
+                .to_digit(16)
+                .zip((*lo as char).to_digit(16))
+                .and_then(|(hi, lo)| u8::try_from(hi * 16 + lo).ok()),
+            _ => None,
+        };
+
+        decoded.is_some_and(is_unreserved)
+    })
+}
+
 #[derive(new)]
 pub struct PrerenderState {
     domains: Vec<FQDN>,
@@ -138,6 +168,14 @@ impl PrerenderState {
         // came from the referer of the request, so it's not that canister's page that would
         // be rendered: the canister serves such a request itself.
         if request.extensions().get::<CanisterFromReferer>().is_some() {
+            return false;
+        }
+
+        // The same goes for a path that the renderer wouldn't request as it is: what it
+        // requests instead can be something else than the canister's page, e.g. `/health`
+        // of the gateway for `/page/../health`. The canister, which the WAF rules were
+        // applied for, serves such a request itself too.
+        if !is_normalized(uri.path()) {
             return false;
         }
 
@@ -324,6 +362,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_is_normalized() {
+        for path in [
+            "/",
+            "/page",
+            "/foo/bar/baz",
+            "/foo/bar/",
+            "//foo",
+            // Dots that aren't a segment of their own
+            "/...",
+            "/.well-known/ic-domains",
+            "/foo..bar/a.b./.c/d..",
+            // Percent-encoding of what needs it
+            "/a%20b",
+            "/caf%C3%A9",
+            "/a%2Fb",
+            "/a%5Cb",
+            "/a%25b",
+            "/a%3Fb%23c",
+            "/a%2B%26%3D%3A%40b",
+            // ..and what only looks like it
+            "/a%",
+            "/a%4",
+            "/a%zzb",
+            "/a%4zb",
+            "/100%/done",
+            // An encoded percent sign isn't decoded twice
+            "/a%2541b",
+            "/page/%252e%252e/health",
+            // Characters that get percent-encoded, which doesn't make it another path
+            "/a{b}\"c^d|e",
+            "/café",
+        ] {
+            assert!(is_normalized(path), "{path}");
+        }
+
+        for path in [
+            // Dot segments
+            "/.",
+            "/..",
+            "/./health",
+            "/page/../health",
+            "/page/..",
+            "/page/.",
+            "/a/./b",
+            "/a//../b",
+            // ..percent-encoded
+            "/page/%2e%2e/health",
+            "/page/%2E%2E/health",
+            "/page/.%2e/health",
+            "/page/%2E./health",
+            "/%2e/health",
+            "/page/%2e%2e",
+            // Backslashes
+            "/page\\..\\health",
+            "/page\\health",
+            "/\\",
+            // Percent-encoding of what never needs it
+            "/he%61lth",
+            "/%68ealth",
+            "/healt%68",
+            "/a%41b",
+            "/a%5Ab",
+            "/a%5ab",
+            "/a%30b",
+            "/a%2Db",
+            "/a%2eb",
+            "/a%5Fb",
+            "/a%7Eb",
+            "/a%7eb",
+            "/%%41",
+            "/a%2541%41",
+        ] {
+            assert!(!is_normalized(path), "{path}");
+        }
+    }
+
     fn make_request(is_bot: bool, authority: FQDN, method: Method) -> Request {
         let ctx = RequestCtx {
             authority: authority.clone(),
@@ -421,6 +536,29 @@ mod tests {
         let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
         req.extensions_mut().insert(CanisterFromReferer);
         assert!(!state.should_render(&Uri::from_static("http://foo/script.php"), &req));
+
+        // the path isn't normalized
+        for uri in [
+            "http://foo/a/../script.php",
+            "http://foo/a/%2e%2e/script.php",
+            "http://foo/./script.php",
+            "http://foo/a\\..\\script.php",
+            "http://foo/s%63ript.php",
+        ] {
+            assert!(
+                !state.should_render(
+                    &Uri::from_static(uri),
+                    &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
+                ),
+                "{uri}"
+            );
+        }
+
+        // ..which the query has nothing to do with
+        assert!(state.should_render(
+            &Uri::from_static("http://foo/script.php?a=/../b&c=%61&d=\\"),
+            &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
+        ));
 
         // draft
         assert!(!state.should_render(
@@ -750,6 +888,61 @@ mod tests {
             renderer.0.lock().unwrap().clone(),
             vec![expected.clone(), expected]
         );
+    }
+
+    /// A path that the renderer wouldn't request as it is isn't pre-rendered: the request is
+    /// passed on as usual
+    #[tokio::test]
+    async fn test_prerender_middleware_not_normalized_path() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let request = |path: &str| {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::from_str(&format!("https://caffeine.xyz{path}")).unwrap();
+            req.headers_mut()
+                .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+            req
+        };
+
+        for path in [
+            "/page/../health",
+            "/page/%2e%2E/health",
+            "/./health",
+            "/page\\..\\health",
+            "/he%61lth",
+            "/page/..?a=b",
+        ] {
+            let resp = router.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(body_string(resp).await, "direct", "{path}");
+            assert!(renderer.0.lock().unwrap().is_empty(), "{path}");
+        }
+
+        // The renderer gets a normalized path as it is, with whatever is in the query
+        for (path, url) in [
+            (
+                "/a%20b/caf%C3%A9",
+                "https%3A%2F%2Fcaffeine.xyz%2Fa%2520b%2Fcaf%25C3%25A9",
+            ),
+            (
+                "/page?a=/../b&c=%61&d=\\",
+                "https%3A%2F%2Fcaffeine.xyz%2Fpage%3Fa%3D%2F..%2Fb%26c%3D%2561%26d%3D%5C",
+            ),
+        ] {
+            let resp = router.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(body_string(resp).await, "pre-rendered", "{path}");
+            assert_eq!(
+                std::mem::take(&mut *renderer.0.lock().unwrap()),
+                vec![
+                    Uri::from_str(&format!(
+                        "https://prerenderer.caffeine.tech/render?url={url}"
+                    ))
+                    .unwrap()
+                ],
+                "{path}"
+            );
+        }
     }
 
     /// A request that passes `should_render()` but has no safe URL to render
