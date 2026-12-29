@@ -2239,6 +2239,71 @@ mod test {
             }
         }
 
+        // The CORS preflight of a call goes by the canister of the path like the call does:
+        // the call doesn't get through if a rule fails its preflight
+        for path in [
+            "/api/v2/canister/{}/query",
+            "/api/v2/canister/{}/call",
+            "/api/v2/canister/{}/read_state",
+            "/api/v3/canister/{}/query",
+            "/api/v3/canister/{}/call",
+            "/api/v3/canister/{}/read_state",
+            "/api/v4/canister/{}/call",
+        ] {
+            let path = |canister_id: &str| path.replace("{}", canister_id);
+
+            for (host, canister_id, referer, expected) in [
+                ("ic0.app".to_string(), PASSED, None, StatusCode::OK),
+                (host(BLOCKED), PASSED, Some(BLOCKED), StatusCode::OK),
+                ("ic0.app".to_string(), BLOCKED, None, BLOCK),
+                (host(PASSED), BLOCKED, Some(PASSED), BLOCK),
+                ("ic0.app".to_string(), OTHER, None, EVIL),
+                (host(PASSED), OTHER, Some(PASSED), EVIL),
+            ] {
+                let path = path(canister_id);
+                let resp = router
+                    .call(request(Method::OPTIONS, &host, &path, referer))
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), expected, "{host}{path} {referer:?}");
+            }
+
+            // Any other method gets a 405 from the route. That's not a request to a canister:
+            // the rules for the one in the path don't apply, nor the ones for the canister
+            // that the domain or the referer name.
+            for method in [
+                Method::GET,
+                Method::HEAD,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+            ] {
+                for (host, canister_id, referer) in [
+                    ("ic0.app".to_string(), PASSED, None),
+                    (host(PASSED), PASSED, Some(PASSED)),
+                    ("ic0.app".to_string(), BLOCKED, None),
+                    (host(BLOCKED), BLOCKED, Some(BLOCKED)),
+                ] {
+                    let path = path(canister_id);
+                    let resp = router
+                        .call(request(method.clone(), &host, &path, referer))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), EVIL, "{method} {host}{path} {referer:?}");
+
+                    // ..which is what it gets without the header that the last rule blocks
+                    let mut req = request(method.clone(), &host, &path, referer);
+                    req.headers_mut().remove("x-evil");
+                    let resp = router.call(req).await.unwrap();
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "{method} {host}{path} {referer:?}"
+                    );
+                }
+            }
+        }
+
         // Under the IC API prefixes only their routes are served. The rest is a 404 of ours and
         // not a request to a canister, whichever one the domain, the query or the referer name.
         for version in ["v2", "v3", "v4"] {

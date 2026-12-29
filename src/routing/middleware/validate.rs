@@ -11,7 +11,7 @@ use candid::Principal;
 use derive_new::new;
 use fqdn::FQDN;
 use http::{
-    HeaderMap, Uri,
+    HeaderMap, Method, Uri,
     header::{HOST, REFERER},
 };
 use ic_bn_lib::{
@@ -243,17 +243,27 @@ pub async fn resolve_middleware(
         // goes by the ID of some canister of the subnet. Telling these apart takes the body,
         // which isn't read before the WAF. So a rule for a canister applies to all that's
         // sent by its ID, the same as a rule on this path does.
-        Some(RequestType::Api(v)) if is_canister_api(v) => request
-            .extract_parts::<RawPathParams>()
-            .await
-            .ok()
-            .and_then(|x| {
-                x.iter()
-                    .find(|(k, _)| *k == "principal")
-                    .and_then(|(_, v)| Principal::from_text(v).ok())
-            }),
+        //
+        // That's the call itself (POST) and its CORS preflight (OPTIONS): a browser sends
+        // it first, and the call doesn't get through if a rule fails it. Any other method
+        // gets a 405 from the route, which isn't a request to a canister.
+        Some(RequestType::Api(v))
+            if is_canister_api(v)
+                && matches!(*request.method(), Method::POST | Method::OPTIONS) =>
+        {
+            request
+                .extract_parts::<RawPathParams>()
+                .await
+                .ok()
+                .and_then(|x| {
+                    x.iter()
+                        .find(|(k, _)| *k == "principal")
+                        .and_then(|(_, v)| Principal::from_text(v).ok())
+                })
+        }
 
-        // The other routes (e.g. the subnet API) don't go to a canister, same as above
+        // The other routes (e.g. the subnet API) and methods don't go to a canister, same as
+        // above
         Some(_) => None,
     };
 
@@ -1337,6 +1347,40 @@ mod test {
                 assert_eq!(seen.handled, Some(Handled(handled)), "{path}");
                 assert_eq!(seen.response_canister_id, handled, "{path}");
                 assert_eq!(seen.error, None, "{path}");
+            }
+        }
+
+        // Only the call (POST) and its CORS preflight (OPTIONS) go by the canister of the path.
+        // The other methods get a 405 from the route and no canister, also not the one that
+        // the domain, the query or the referer resolve to.
+        for path in &paths {
+            for (method, expected) in [
+                (Method::POST, Some(canister(CANISTER_PATH))),
+                (Method::OPTIONS, Some(canister(CANISTER_PATH))),
+                (Method::GET, None),
+                (Method::HEAD, None),
+                (Method::PUT, None),
+                (Method::PATCH, None),
+                (Method::DELETE, None),
+            ] {
+                let mut req = with_referer(
+                    api_request(
+                        "known.example.com",
+                        &format!("{path}?canisterId={CANISTER_OTHER}"),
+                    ),
+                    CANISTER_DOMAIN,
+                );
+                *req.method_mut() = method.clone();
+                let seen = run_resolved(state_with(Some(CANISTER_DOMAIN), true, true), req).await;
+
+                assert_eq!(seen.between, Some(Between(expected)), "{method} {path}");
+                // Only the call gets to the handler (the gateway answers the preflight in
+                // its CORS layer, which isn't a part of this router)
+                assert_eq!(
+                    seen.handled.is_some(),
+                    method == Method::POST,
+                    "{method} {path}"
+                );
             }
         }
 
