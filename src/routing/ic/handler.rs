@@ -1512,7 +1512,9 @@ mod test {
 
     /// Fake IC whose canister asks for its query to be upgraded to an update call, whose
     /// certified reply is a 206 response with the first half of [`Self::ASSET`]. It answers the
-    /// query for the rest (with `Range`) with a 206 response whose `Content-Range` v2 certifies.
+    /// query for the rest (with `Range`) with a 206 response whose `Content-Range` v2 certifies,
+    /// along with its `Content-Type`: the library only stitches the parts that certify the same
+    /// representation of the asset as the first one.
     #[derive(Debug, Default)]
     struct StitchedUpdateCanister {
         certifier: TestCertifier,
@@ -1595,14 +1597,17 @@ mod test {
 
                     let mut response = ic_http_certification::HttpResponse::builder()
                         .with_status_code(ic_http_certification::StatusCode::PARTIAL_CONTENT)
-                        .with_headers(vec![("Content-Range".into(), "bytes 3-5/6".into())])
+                        .with_headers(vec![
+                            ("Content-Type".into(), "text/plain".into()),
+                            ("Content-Range".into(), "bytes 3-5/6".into()),
+                        ])
                         .with_body(&Self::ASSET[3..])
                         .build();
                     self.certifier.certify_v2_response(
                         *canister_id,
                         &request.url,
                         &mut response,
-                        &["content-range"],
+                        &["content-type", "content-range"],
                     );
                     Ok(query_reply(Self::encode(
                         206,
@@ -1651,7 +1656,9 @@ mod test {
     }
 
     /// Fake IC whose canister answers `http_request` with a body that response verification v1
-    /// certifies as the whole asset, with `status_code` and `content_range` (if set)
+    /// certifies as the whole asset, with `status_code` and `content_range` (if set). Its
+    /// certified metadata doesn't list the verification versions that it supports, so the
+    /// library accepts v1 for it.
     #[derive(Debug, Default)]
     struct V1Canister {
         status_code: u16,
@@ -1673,13 +1680,21 @@ mod test {
     impl ClientHttp<Full<Bytes>> for V1Canister {
         async fn execute(&self, req: http::Request<Full<Bytes>>) -> Result<Response, HttpError> {
             let envelope = envelope(req).await;
-            let EnvelopeContent::Query {
-                canister_id,
-                method_name,
-                ..
-            } = envelope.content.as_ref()
-            else {
-                return Ok(generate_response(16));
+            let (canister_id, method_name) = match envelope.content.as_ref() {
+                EnvelopeContent::Query {
+                    canister_id,
+                    method_name,
+                    ..
+                } => (canister_id, method_name),
+                // The library reads the canister's metadata, to check that it doesn't list
+                // a higher verification version than v1. The canister is the one in the path.
+                EnvelopeContent::ReadState { paths, .. } => {
+                    let canister_id = Principal::from_slice(paths[0][1].as_bytes());
+                    return Ok(cbor_response(
+                        self.certifier.read_state_no_metadata(canister_id),
+                    ));
+                }
+                EnvelopeContent::Call { .. } => return Ok(generate_response(16)),
             };
             assert_eq!(method_name, "http_request");
             self.queries.fetch_add(1, Ordering::SeqCst);

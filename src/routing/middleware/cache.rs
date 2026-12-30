@@ -293,6 +293,25 @@ mod test {
             assert_eq!(client.hosts(path), vec![Some(host_port.clone())], "{path}");
         }
 
+        // ...and it's the port of that source only: with X-Forwarded-Host the ones of the URI
+        // and of Host aren't used, same as their hosts
+        get(
+            &mut router,
+            "/port5",
+            &[(HOST, &host_port), (X_FORWARDED_HOST, &host)],
+        )
+        .await;
+        get(
+            &mut router,
+            "http://gateway.internal:8443/port6",
+            &[(X_FORWARDED_HOST, &host)],
+        )
+        .await;
+
+        for path in ["/port5", "/port6"] {
+            assert_eq!(client.hosts(path), vec![Some(host.clone())], "{path}");
+        }
+
         // ...and the responses for different ports are cached separately
         for _ in 0..2 {
             get(&mut router, &format!("http://{host_port}/port4"), &[]).await;

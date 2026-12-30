@@ -416,8 +416,10 @@ pub mod certifier {
 
     use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
     use candid::Principal;
-    use ic_bn_lib::ic_transport_types::{Envelope, TransportCallResponse, to_request_id};
-    use ic_certification::{Certificate, HashTree, fork, labeled, leaf};
+    use ic_bn_lib::ic_transport_types::{
+        Envelope, ReadStateResponse, TransportCallResponse, to_request_id,
+    };
+    use ic_certification::{Certificate, HashTree, empty, fork, labeled, leaf};
     use ic_http_certification::{
         CERTIFICATE_EXPRESSION_HEADER_NAME, DefaultCelBuilder, DefaultCelExpression,
         DefaultResponseCertification, HttpCertification, HttpCertificationPath,
@@ -579,6 +581,20 @@ pub mod certifier {
                 ),
             ));
             serde_cbor_2::to_vec(&TransportCallResponse::Replied { certificate }).unwrap()
+        }
+
+        /// Returns the CBOR-encoded response of the `read_state` endpoint for `canister_id`:
+        /// a certificate stating that the canister has no metadata. The HTTP gateway library
+        /// looks up the response verification versions that a canister lists there
+        /// (`supported_certificate_versions`) before it accepts a response verified with a
+        /// lower version than the highest one, so this is a canister that lists none.
+        #[must_use]
+        pub fn read_state_no_metadata(&self, canister_id: Principal) -> Vec<u8> {
+            let certificate = self.certificate_of(labeled(
+                "canister",
+                labeled(canister_id.as_slice(), labeled("metadata", empty())),
+            ));
+            serde_cbor_2::to_vec(&ReadStateResponse { certificate }).unwrap()
         }
     }
 }

@@ -26,7 +26,13 @@ use tokio::time::timeout;
 use tracing::info;
 use url::Url;
 
-use crate::routing::{RequestCtx, middleware::is_bot::IsBot};
+use crate::routing::{
+    RequestCtx,
+    middleware::{
+        is_bot::IsBot,
+        validate::{CanisterFromReferer, authority_port},
+    },
+};
 
 const HEADER_SECRET: HeaderName = hname!("x-worker-secret");
 const HEADER_X_PRE_RENDERED: HeaderName = hname!("x-pre-rendered");
@@ -91,6 +97,36 @@ fn is_static_asset(path: &str) -> bool {
     STATIC_ASSET_EXTENSIONS.iter().any(|x| path.ends_with(*x))
 }
 
+/// Whether the character never needs to be percent-encoded in a URL (RFC 3986, 2.3)
+const fn is_unreserved(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~')
+}
+
+/// Whether URL normalization leaves the path as it is, so that whoever is given the URL
+/// requests the very same path.
+///
+/// Normalization removes the dot segments and decodes the percent-encoded characters that
+/// never need encoding (RFC 3986, 6.2.2), and a browser also reads a backslash as a slash.
+/// So `/page/../health`, `/page/%2e%2e/health`, `/page\..\health` and `/he%61lth` can all be
+/// requested as `/health`.
+fn is_normalized(path: &str) -> bool {
+    if path.contains('\\') || path.split('/').any(|x| matches!(x, "." | "..")) {
+        return false;
+    }
+
+    !path.as_bytes().windows(3).any(|x| {
+        let decoded = match x {
+            [b'%', hi, lo] => (*hi as char)
+                .to_digit(16)
+                .zip((*lo as char).to_digit(16))
+                .and_then(|(hi, lo)| u8::try_from(hi * 16 + lo).ok()),
+            _ => None,
+        };
+
+        decoded.is_some_and(is_unreserved)
+    })
+}
+
 #[derive(new)]
 pub struct PrerenderState {
     domains: Vec<FQDN>,
@@ -130,6 +166,35 @@ impl PrerenderState {
         let Some(ctx) = request.extensions().get::<Arc<RequestCtx>>() else {
             return false;
         };
+
+        // The renderer fetches the page by its URL. That doesn't lead to the canister if it
+        // came from the referer of the request, so it's not that canister's page that would
+        // be rendered: the canister serves such a request itself.
+        if request.extensions().get::<CanisterFromReferer>().is_some() {
+            return false;
+        }
+
+        // The same goes for a path that the renderer wouldn't request as it is: what it
+        // requests instead can be something else than the canister's page, e.g. `/health`
+        // of the gateway for `/page/../health`. The canister, which the WAF rules were
+        // applied for, serves such a request itself too.
+        if !is_normalized(uri.path()) {
+            return false;
+        }
+
+        // ..and for an authority with a port. The canister is asked for `host:port` then (the
+        // handler sends it the authority with its port as `Host`), while the renderer is
+        // given the URL without one: the client doesn't choose the port that the renderer
+        // connects to. So it would request the page of the default port instead.
+        //
+        // It's the port of the authority that the gateway goes by, like everywhere else: with
+        // `X-Forwarded-Host` in the request neither the URI nor `Host` are looked at. Behind
+        // a proxy these two can name the gateway as the proxy's backend, with the port that
+        // it listens on (`ic-http-lb` sets the URI to its backend's), which says nothing
+        // about the page.
+        if authority_port(uri, request.headers()).is_some_and(|x| x != 443) {
+            return false;
+        }
 
         if ctx
             .authority
@@ -314,6 +379,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_is_normalized() {
+        for path in [
+            "/",
+            "/page",
+            "/foo/bar/baz",
+            "/foo/bar/",
+            "//foo",
+            // Dots that aren't a segment of their own
+            "/...",
+            "/.well-known/ic-domains",
+            "/foo..bar/a.b./.c/d..",
+            // Percent-encoding of what needs it
+            "/a%20b",
+            "/caf%C3%A9",
+            "/a%2Fb",
+            "/a%5Cb",
+            "/a%25b",
+            "/a%3Fb%23c",
+            "/a%2B%26%3D%3A%40b",
+            // ..and what only looks like it
+            "/a%",
+            "/a%4",
+            "/a%zzb",
+            "/a%4zb",
+            "/100%/done",
+            // An encoded percent sign isn't decoded twice
+            "/a%2541b",
+            "/page/%252e%252e/health",
+            // Characters that get percent-encoded, which doesn't make it another path
+            "/a{b}\"c^d|e",
+            "/café",
+        ] {
+            assert!(is_normalized(path), "{path}");
+        }
+
+        for path in [
+            // Dot segments
+            "/.",
+            "/..",
+            "/./health",
+            "/page/../health",
+            "/page/..",
+            "/page/.",
+            "/a/./b",
+            "/a//../b",
+            // ..percent-encoded
+            "/page/%2e%2e/health",
+            "/page/%2E%2E/health",
+            "/page/.%2e/health",
+            "/page/%2E./health",
+            "/%2e/health",
+            "/page/%2e%2e",
+            // Backslashes
+            "/page\\..\\health",
+            "/page\\health",
+            "/\\",
+            // Percent-encoding of what never needs it
+            "/he%61lth",
+            "/%68ealth",
+            "/healt%68",
+            "/a%41b",
+            "/a%5Ab",
+            "/a%5ab",
+            "/a%30b",
+            "/a%2Db",
+            "/a%2eb",
+            "/a%5Fb",
+            "/a%7Eb",
+            "/a%7eb",
+            "/%%41",
+            "/a%2541%41",
+        ] {
+            assert!(!is_normalized(path), "{path}");
+        }
+    }
+
     fn make_request(is_bot: bool, authority: FQDN, method: Method) -> Request {
         let ctx = RequestCtx {
             authority: authority.clone(),
@@ -405,6 +547,116 @@ mod tests {
         assert!(!state.should_render(
             &Uri::from_static("http://foo/script.php"),
             &make_request(true, fqdn!("foo.caffeine.xyz"), Method::POST)
+        ));
+
+        // the canister is from the referer
+        let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+        req.extensions_mut().insert(CanisterFromReferer);
+        assert!(!state.should_render(&Uri::from_static("http://foo/script.php"), &req));
+
+        // the path isn't normalized
+        for uri in [
+            "http://foo/a/../script.php",
+            "http://foo/a/%2e%2e/script.php",
+            "http://foo/./script.php",
+            "http://foo/a\\..\\script.php",
+            "http://foo/s%63ript.php",
+        ] {
+            assert!(
+                !state.should_render(
+                    &Uri::from_static(uri),
+                    &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
+                ),
+                "{uri}"
+            );
+        }
+
+        // the authority has a port other than the default one, in the URI..
+        for (uri, expected) in [
+            ("http://foo:8443/script.php", false),
+            ("http://foo:80/script.php", false),
+            ("http://foo:443/script.php", true),
+        ] {
+            assert_eq!(
+                state.should_render(
+                    &Uri::from_static(uri),
+                    &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
+                ),
+                expected,
+                "{uri}"
+            );
+        }
+
+        // ..or in the headers
+        for (name, value, expected) in [
+            (http::header::HOST, "foo.caffeine.xyz:8443", false),
+            (http::header::HOST, "foo.caffeine.xyz:443", true),
+            (http::header::HOST, "foo.caffeine.xyz", true),
+            (hname!("x-forwarded-host"), "foo.caffeine.xyz:8443", false),
+            (hname!("x-forwarded-host"), "foo.caffeine.xyz", true),
+        ] {
+            let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+            req.headers_mut()
+                .insert(name.clone(), HeaderValue::from_static(value));
+            assert_eq!(
+                state.should_render(&Uri::from_static("/script.php"), &req),
+                expected,
+                "{name}: {value}"
+            );
+        }
+
+        // With `X-Forwarded-Host` it's only its port that counts, as for the host: behind a
+        // proxy the URI and `Host` name the gateway itself, not the page
+        for (uri, host, forwarded_host, expected) in [
+            (
+                "/script.php",
+                "foo.caffeine.xyz:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "/script.php",
+                "gateway.internal:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "https://gateway.internal:8443/script.php",
+                "gateway.internal:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "/script.php",
+                "foo.caffeine.xyz",
+                "foo.caffeine.xyz:8443",
+                false,
+            ),
+            (
+                "https://foo.caffeine.xyz/script.php",
+                "foo.caffeine.xyz:443",
+                "foo.caffeine.xyz:8443",
+                false,
+            ),
+        ] {
+            let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+            req.headers_mut()
+                .insert(http::header::HOST, HeaderValue::from_static(host));
+            req.headers_mut().insert(
+                hname!("x-forwarded-host"),
+                HeaderValue::from_static(forwarded_host),
+            );
+            assert_eq!(
+                state.should_render(&Uri::from_static(uri), &req),
+                expected,
+                "{uri} {host} {forwarded_host}"
+            );
+        }
+
+        // ..which the query has nothing to do with
+        assert!(state.should_render(
+            &Uri::from_static("http://foo/script.php?a=/../b&c=%61&d=\\"),
+            &make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET)
         ));
 
         // draft
@@ -735,6 +987,108 @@ mod tests {
             renderer.0.lock().unwrap().clone(),
             vec![expected.clone(), expected]
         );
+    }
+
+    /// A path that the renderer wouldn't request as it is isn't pre-rendered: the request is
+    /// passed on as usual
+    #[tokio::test]
+    async fn test_prerender_middleware_not_normalized_path() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let request = |path: &str| {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::from_str(&format!("https://caffeine.xyz{path}")).unwrap();
+            req.headers_mut()
+                .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+            req
+        };
+
+        for path in [
+            "/page/../health",
+            "/page/%2e%2E/health",
+            "/./health",
+            "/page\\..\\health",
+            "/he%61lth",
+            "/page/..?a=b",
+        ] {
+            let resp = router.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(body_string(resp).await, "direct", "{path}");
+            assert!(renderer.0.lock().unwrap().is_empty(), "{path}");
+        }
+
+        // The renderer gets a normalized path as it is, with whatever is in the query
+        for (path, url) in [
+            (
+                "/a%20b/caf%C3%A9",
+                "https%3A%2F%2Fcaffeine.xyz%2Fa%2520b%2Fcaf%25C3%25A9",
+            ),
+            (
+                "/page?a=/../b&c=%61&d=\\",
+                "https%3A%2F%2Fcaffeine.xyz%2Fpage%3Fa%3D%2F..%2Fb%26c%3D%2561%26d%3D%5C",
+            ),
+        ] {
+            let resp = router.clone().oneshot(request(path)).await.unwrap();
+            assert_eq!(body_string(resp).await, "pre-rendered", "{path}");
+            assert_eq!(
+                std::mem::take(&mut *renderer.0.lock().unwrap()),
+                vec![
+                    Uri::from_str(&format!(
+                        "https://prerenderer.caffeine.tech/render?url={url}"
+                    ))
+                    .unwrap()
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    /// A request for another port than the default one isn't pre-rendered: the renderer would
+    /// fetch the page from the default port
+    #[tokio::test]
+    async fn test_prerender_middleware_authority_port() {
+        let renderer = Arc::new(RecordingRenderer::default());
+        let router = create_router(renderer.clone());
+
+        let request = |uri: &str, host: Option<&'static str>| {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = Uri::from_str(uri).unwrap();
+            req.headers_mut()
+                .insert(USER_AGENT, hval!("Googlebot-Image/1.0"));
+            if let Some(v) = host {
+                req.headers_mut()
+                    .insert(http::header::HOST, HeaderValue::from_static(v));
+            }
+            req
+        };
+
+        for (uri, host) in [
+            ("https://caffeine.xyz:8443/foo", None),
+            ("https://caffeine.xyz:80/foo", None),
+            ("/foo", Some("caffeine.xyz:8443")),
+        ] {
+            let resp = router.clone().oneshot(request(uri, host)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} {host:?}");
+            assert_eq!(body_string(resp).await, "direct", "{uri} {host:?}");
+            assert!(renderer.0.lock().unwrap().is_empty(), "{uri} {host:?}");
+        }
+
+        // The default port is the one that the renderer fetches from
+        for (uri, host) in [
+            ("https://caffeine.xyz:443/foo", None),
+            ("/foo", Some("caffeine.xyz:443")),
+        ] {
+            let resp = router.clone().oneshot(request(uri, host)).await.unwrap();
+            assert_eq!(body_string(resp).await, "pre-rendered", "{uri} {host:?}");
+            assert_eq!(
+                std::mem::take(&mut *renderer.0.lock().unwrap()),
+                vec![Uri::from_static(
+                    "https://prerenderer.caffeine.tech/render?url=https%3A%2F%2Fcaffeine.xyz%2Ffoo"
+                )],
+                "{uri} {host:?}"
+            );
+        }
     }
 
     /// A request that passes `should_render()` but has no safe URL to render
