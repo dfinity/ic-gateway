@@ -1247,6 +1247,78 @@ mod test {
             assert_eq!(client.take_rendered(), Vec::<String>::new(), "{host}");
         }
 
+        // With `X-Forwarded-Host` (e.g. behind `ic-http-lb`) the authority is the one in it,
+        // and so is the port: the URI and `Host` name the gateway then, not the page
+        let forwarded = |uri_host: &str, host: Option<&str>, forwarded_host: &str| {
+            let mut req = bot_request(uri_host, "/page", None);
+            if let Some(v) = host {
+                req.headers_mut()
+                    .insert(http::header::HOST, HeaderValue::from_str(v).unwrap());
+            }
+            req.headers_mut().insert(
+                "x-forwarded-host",
+                HeaderValue::from_str(forwarded_host).unwrap(),
+            );
+            req
+        };
+
+        let page = format!("{PASSED}.ic0.app");
+        let page_port = format!("{PASSED}.ic0.app:8443");
+
+        for (uri_host, host, forwarded_host) in [
+            ("gateway.internal:8443", None, &page),
+            (
+                "gateway.internal:8443",
+                Some("gateway.internal:8443"),
+                &page,
+            ),
+            (page_port.as_str(), Some(page_port.as_str()), &page),
+        ] {
+            let resp = router
+                .call(forwarded(uri_host, host, forwarded_host))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri_host} {host:?}");
+            assert_eq!(
+                resp.headers().get("x-pre-rendered").unwrap(),
+                "1",
+                "{uri_host} {host:?}"
+            );
+            assert_eq!(
+                client.take_rendered(),
+                vec![format!(
+                    "http://renderer.test/render?url=https%3A%2F%2F{PASSED}.ic0.app%2Fpage"
+                )],
+                "{uri_host} {host:?}"
+            );
+        }
+
+        for (uri_host, host) in [
+            (page.as_str(), None),
+            (page.as_str(), Some(page.as_str())),
+            ("gateway.internal", Some("gateway.internal:443")),
+        ] {
+            let resp = router
+                .call(forwarded(uri_host, host, &page_port))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri_host} {host:?}");
+            assert!(
+                resp.headers().get("x-pre-rendered").is_none(),
+                "{uri_host} {host:?}"
+            );
+            assert_eq!(
+                resp.headers().get("x-ic-canister-id").unwrap(),
+                PASSED,
+                "{uri_host} {host:?}"
+            );
+            assert_eq!(
+                client.take_rendered(),
+                Vec::<String>::new(),
+                "{uri_host} {host:?}"
+            );
+        }
+
         // The page is prerendered from the default port, with or without it in the authority
         for host in [format!("{PASSED}.ic0.app:443"), format!("{PASSED}.ic0.app")] {
             let resp = router

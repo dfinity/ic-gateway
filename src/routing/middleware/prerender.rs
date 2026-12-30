@@ -182,9 +182,16 @@ impl PrerenderState {
             return false;
         }
 
-        // ..and for an authority with a port. The renderer is given the URL without one: the
-        // client doesn't choose the port that the renderer connects to. So it requests the
-        // page from the default port, which isn't where this request was sent to.
+        // ..and for an authority with a port. The canister is asked for `host:port` then (the
+        // handler sends it the authority with its port as `Host`), while the renderer is
+        // given the URL without one: the client doesn't choose the port that the renderer
+        // connects to. So it would request the page of the default port instead.
+        //
+        // It's the port of the authority that the gateway goes by, like everywhere else: with
+        // `X-Forwarded-Host` in the request neither the URI nor `Host` are looked at. Behind
+        // a proxy these two can name the gateway as the proxy's backend, with the port that
+        // it listens on (`ic-http-lb` sets the URI to its backend's), which says nothing
+        // about the page.
         if authority_port(uri, request.headers()).is_some_and(|x| x != 443) {
             return false;
         }
@@ -595,6 +602,54 @@ mod tests {
                 state.should_render(&Uri::from_static("/script.php"), &req),
                 expected,
                 "{name}: {value}"
+            );
+        }
+
+        // With `X-Forwarded-Host` it's only its port that counts, as for the host: behind a
+        // proxy the URI and `Host` name the gateway itself, not the page
+        for (uri, host, forwarded_host, expected) in [
+            (
+                "/script.php",
+                "foo.caffeine.xyz:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "/script.php",
+                "gateway.internal:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "https://gateway.internal:8443/script.php",
+                "gateway.internal:8443",
+                "foo.caffeine.xyz",
+                true,
+            ),
+            (
+                "/script.php",
+                "foo.caffeine.xyz",
+                "foo.caffeine.xyz:8443",
+                false,
+            ),
+            (
+                "https://foo.caffeine.xyz/script.php",
+                "foo.caffeine.xyz:443",
+                "foo.caffeine.xyz:8443",
+                false,
+            ),
+        ] {
+            let mut req = make_request(true, fqdn!("foo.caffeine.xyz"), Method::GET);
+            req.headers_mut()
+                .insert(http::header::HOST, HeaderValue::from_static(host));
+            req.headers_mut().insert(
+                hname!("x-forwarded-host"),
+                HeaderValue::from_static(forwarded_host),
+            );
+            assert_eq!(
+                state.should_render(&Uri::from_static(uri), &req),
+                expected,
+                "{uri} {host} {forwarded_host}"
             );
         }
 
