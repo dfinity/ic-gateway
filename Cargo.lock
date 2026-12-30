@@ -3252,8 +3252,9 @@ dependencies = [
 
 [[package]]
 name = "ic-bn-lib"
-version = "0.0.0-git"
-source = "git+https://github.com/dfinity/ic-bn-lib?branch=igor%2Fwaf-canister-id#ba4933fa9546283e28e9f32d811e96531b42be1f"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ce9ab47e5d502a56fec8e1f9a68540b761924e2174f4eaab268b7406997358b"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3403,8 +3404,9 @@ dependencies = [
 
 [[package]]
 name = "ic-custom-domains-canister-api"
-version = "0.5.0"
-source = "git+https://github.com/dfinity/ic-bn-lib?branch=igor%2Fwaf-canister-id#ba4933fa9546283e28e9f32d811e96531b42be1f"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7461e58fe3e6a744e747118a6a7e794074a8a024bb3f20670297398b7b0f0ad"
 dependencies = [
  "candid",
  "derive-new",
