@@ -178,6 +178,23 @@ fn is_api_path(path: &str) -> bool {
     })
 }
 
+/// Returns `true` if the HTTP->IC handler serves the method.
+///
+/// See `router_http` in `setup_router` (`HEAD` goes with `GET` there). A request with any
+/// other one gets a 405 from it, so it isn't a request to a canister.
+pub const fn is_http_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET
+            | Method::HEAD
+            | Method::POST
+            | Method::PUT
+            | Method::DELETE
+            | Method::PATCH
+            | Method::OPTIONS
+    )
+}
+
 /// Where a request goes that doesn't match any of the routes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
@@ -576,6 +593,7 @@ pub async fn setup_router(
         .layer(option_layer(prerender_mw))
         .layer(cache_middleware);
 
+    // The methods are the ones of `is_http_method`: keep them the same
     let router_http = Router::new().fallback(
         post(handler::handler)
             .get(handler::handler)
@@ -2152,6 +2170,78 @@ mod test {
                         resp.status()
                     );
                 }
+            }
+        }
+
+        // The HTTP->IC handler serves these methods, and the rules for the canister apply to
+        // them all. Any other one gets a 405 from it, which isn't a request to a canister: the
+        // rules for the one that it resolves to don't apply, neither to exempt it nor to block it.
+        let served = [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::OPTIONS,
+        ];
+        let not_served = [
+            Method::TRACE,
+            Method::CONNECT,
+            Method::from_bytes(b"PROPFIND").unwrap(),
+            Method::from_bytes(b"PURGE").unwrap(),
+        ];
+        for (method, is_served) in served
+            .iter()
+            .map(|x| (x, true))
+            .chain(not_served.iter().map(|x| (x, false)))
+        {
+            assert_eq!(is_http_method(method), is_served, "{method}");
+
+            for (host, path, referer, canister_id) in [
+                (host(PASSED), "/".to_string(), None, PASSED),
+                (
+                    "ic0.app".to_string(),
+                    format!("/foo?canisterId={PASSED}"),
+                    None,
+                    PASSED,
+                ),
+                (
+                    "ic0.app".to_string(),
+                    "/foo.js".to_string(),
+                    Some(PASSED),
+                    PASSED,
+                ),
+                (host(BLOCKED), "/".to_string(), None, BLOCKED),
+                (
+                    "ic0.app".to_string(),
+                    format!("/foo?canisterId={BLOCKED}"),
+                    None,
+                    BLOCKED,
+                ),
+            ] {
+                let resp = router
+                    .call(request(method.clone(), &host, &path, referer))
+                    .await
+                    .unwrap();
+                let expected = match (is_served, canister_id) {
+                    (true, BLOCKED) => BLOCK,
+                    (true, _) => StatusCode::OK,
+                    (false, _) => EVIL,
+                };
+                assert_eq!(resp.status(), expected, "{method} {host}{path} {referer:?}");
+
+                // Without the header that the last rule blocks, the handler's answer shows
+                // whether it serves the method
+                let mut req = request(method.clone(), &host, &path, referer);
+                req.headers_mut().remove("x-evil");
+                let resp = router.call(req).await.unwrap();
+                let expected = match (is_served, canister_id) {
+                    (true, BLOCKED) => BLOCK,
+                    (true, _) => StatusCode::OK,
+                    (false, _) => StatusCode::METHOD_NOT_ALLOWED,
+                };
+                assert_eq!(resp.status(), expected, "{method} {host}{path} {referer:?}");
             }
         }
 

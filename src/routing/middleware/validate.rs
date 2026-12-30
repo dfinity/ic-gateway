@@ -24,7 +24,7 @@ use crate::routing::{
     CanisterId, ErrorCause, Fallback, FallbackRouting, RequestCtx, RequestType,
     domain::{DomainLookup, ResolvesDomain},
     error_cause::{CanisterError, ClientError, ERROR_CONTEXT},
-    is_for_hostname,
+    is_for_hostname, is_http_method,
 };
 
 /// Returns the port of the request's authority, if it has one.
@@ -103,17 +103,24 @@ struct Resolution {
 
 impl Resolution {
     /// Canister that a request goes to that matches none of the routes: the one that was
-    /// resolved, if the request gets to the HTTP->IC handler. The rest of what's served there
-    /// (e.g. the health check) isn't a canister's, while the query or the referer of such
-    /// a request can name any canister.
-    fn fallback_canister_id(&self, fallback: &FallbackRouting, path: &str) -> Option<Principal> {
+    /// resolved, if the request gets to the HTTP->IC handler with a method that it serves
+    /// (any other one gets a 405 from it). The rest of what's served there (e.g. the health
+    /// check) isn't a canister's, while the query or the referer of such a request can name
+    /// any canister.
+    fn fallback_canister_id(
+        &self,
+        fallback: &FallbackRouting,
+        method: &Method,
+        path: &str,
+    ) -> Option<Principal> {
         let (Some(authority), Ok(lookup)) = (&self.authority, &self.lookup) else {
             return None;
         };
 
-        lookup
-            .canister_id
-            .filter(|_| fallback.route(authority, &lookup.domain, path, true) == Fallback::Http)
+        lookup.canister_id.filter(|_| {
+            is_http_method(method)
+                && fallback.route(authority, &lookup.domain, path, true) == Fallback::Http
+        })
     }
 }
 
@@ -227,8 +234,11 @@ pub async fn resolve_middleware(
         // that the domain, the query or the referer resolve to.
         None | Some(RequestType::Http) => {
             let resolution = resolve(&state, &request);
-            let canister_id =
-                resolution.fallback_canister_id(&state.fallback, request.uri().path());
+            let canister_id = resolution.fallback_canister_id(
+                &state.fallback,
+                request.method(),
+                request.uri().path(),
+            );
             request.extensions_mut().insert(resolution);
 
             canister_id
@@ -1183,6 +1193,51 @@ mod test {
             assert_eq!(seen.handled, Some(Handled(expected)), "{uri}");
             assert_eq!(seen.response_canister_id, expected, "{uri}");
             assert_eq!(seen.error, None, "{uri}");
+        }
+
+        // That's for the methods that the HTTP->IC handler serves. Any other one gets a 405
+        // from it (which the handler of this router doesn't do) and no canister, wherever
+        // it would come from.
+        for (method, expected) in [
+            (Method::GET, true),
+            (Method::HEAD, true),
+            (Method::POST, true),
+            (Method::PUT, true),
+            (Method::DELETE, true),
+            (Method::PATCH, true),
+            (Method::OPTIONS, true),
+            (Method::TRACE, false),
+            (Method::CONNECT, false),
+            (Method::from_bytes(b"PROPFIND").unwrap(), false),
+        ] {
+            for (state, req, canister_id) in [
+                (
+                    state_with(Some(CANISTER_DOMAIN), true, true),
+                    request("known.example.com", "/index.html"),
+                    CANISTER_DOMAIN,
+                ),
+                (
+                    state_with(None, true, true),
+                    request("known.example.com", &query),
+                    CANISTER_OTHER,
+                ),
+                (
+                    state_with(None, true, true),
+                    with_referer(request("known.example.com", "/"), CANISTER_PATH),
+                    CANISTER_PATH,
+                ),
+            ] {
+                let mut req = req;
+                *req.method_mut() = method.clone();
+                let uri = req.uri().clone();
+                let seen = run_resolved(state, req).await;
+
+                assert_eq!(
+                    seen.between,
+                    Some(Between(expected.then(|| canister(canister_id)))),
+                    "{method} {uri}"
+                );
+            }
         }
     }
 
